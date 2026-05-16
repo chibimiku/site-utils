@@ -7,6 +7,7 @@
 // @match        https://www.pixiv.net/illustration/create*
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_listValues
 // ==/UserScript==
 
 (function() {
@@ -22,16 +23,20 @@
 
     (function dumpStorageStatus() {
         try {
+            console.log('[Pixiv填充] 💾 === GM 储存全量诊断 ===');
+            const allKeys = typeof GM_listValues === 'function' ? GM_listValues() : [];
+            console.log(`[Pixiv填充] 💾 GM_listValues() 返回 ${allKeys.length} 个键:`, allKeys);
             const raw = GM_getValue(STORAGE_KEY, null);
             if (raw === null) {
-                console.log('[Pixiv填充] 💾 启动储存检查: 暂无历史 JSON 数据');
+                console.log('[Pixiv填充] 💾 pixiv_json_history 键: null (无数据)');
             } else {
                 const history = JSON.parse(raw);
-                console.log(`[Pixiv填充] 💾 启动储存检查: 共 ${history.length} 条记录`);
+                console.log(`[Pixiv填充] 💾 pixiv_json_history: 共 ${history.length} 条记录`);
                 history.forEach((entry, i) => {
                     console.log(`  [${i}] ID=${entry.id} 时间=${new Date(entry.timestamp).toLocaleString()} 字段=${Object.keys(entry.data).join(',')}`);
                 });
             }
+            console.log('[Pixiv填充] 💾 === 诊断结束 ===');
         } catch(e) {
             console.warn('[Pixiv填充] 💾 启动储存检查异常:', e);
         }
@@ -64,6 +69,17 @@
         }
         GM_setValue(STORAGE_KEY, JSON.stringify(history));
         console.log(`[Pixiv填充] 💾 已保存JSON到本地储存，当前共 ${history.length} 条，最新 ID=${entry.id}`);
+
+        const verifyRead = GM_getValue(STORAGE_KEY, null);
+        if (verifyRead !== null) {
+            const verifyParsed = JSON.parse(verifyRead);
+            console.log(`[Pixiv填充] ✅ 写入验证通过: 立即读回 ${verifyParsed.length} 条记录`);
+        } else {
+            console.error('[Pixiv填充] ❌ 写入验证失败: GM_setValue 后立即 GM_getValue 返回 null！');
+        }
+
+        const allKeys = typeof GM_listValues === 'function' ? GM_listValues() : [];
+        console.log(`[Pixiv填充] 🔑 当前 GM 储存共 ${allKeys.length} 个键:`, allKeys);
     }
 
     function updateLatestJsonTags(tags) {

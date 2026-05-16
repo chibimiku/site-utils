@@ -7,6 +7,7 @@
 // @match        https://www.chichi-pui.com/posts/upload/*
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_listValues
 // ==/UserScript==
 
 (function() {
@@ -20,16 +21,23 @@
 
     (function dumpStorageStatus() {
         try {
+            console.log('[chichi-pui 填词助手] 💾 === GM 储存全量诊断 ===');
+            const allKeys = typeof GM_listValues === 'function' ? GM_listValues() : [];
+            console.log(`[chichi-pui 填词助手] 💾 GM_listValues() 返回 ${allKeys.length} 个键:`, allKeys);
+            if (allKeys.length === 0) {
+                console.log('[chichi-pui 填词助手] 💾 ⚠️ GM 储存完全为空！这意味着 Pixiv 脚本的 GM_setValue 写入未生效或储存被隔离。');
+            }
             const raw = GM_getValue('pixiv_json_history', null);
             if (raw === null) {
-                console.log('[chichi-pui 填词助手] 💾 启动储存检查: 暂无 Pixiv JSON 数据');
+                console.log('[chichi-pui 填词助手] 💾 pixiv_json_history 键: null (无数据)');
             } else {
                 const history = JSON.parse(raw);
-                console.log(`[chichi-pui 填词助手] 💾 启动储存检查: 共 ${history.length} 条记录`);
+                console.log(`[chichi-pui 填词助手] 💾 pixiv_json_history: 共 ${history.length} 条记录`);
                 history.forEach((entry, i) => {
                     console.log(`  [${i}] ID=${entry.id} 时间=${new Date(entry.timestamp).toLocaleString()} 字段=${Object.keys(entry.data).join(',')}`);
                 });
             }
+            console.log('[chichi-pui 填词助手] 💾 === 诊断结束 ===');
         } catch(e) {
             console.warn('[chichi-pui 填词助手] 💾 启动储存检查异常:', e);
         }
