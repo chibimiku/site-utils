@@ -13,6 +13,10 @@
     'use strict';
 
     console.log('[chichi-pui 填词助手] 🚀 脚本已启动，当前页面 URL:', location.href);
+    console.log('[chichi-pui 填词助手] 🔑 GM权限检测: typeof GM_getValue =', typeof GM_getValue, ', typeof GM_setValue =', typeof GM_setValue);
+    if (typeof GM_getValue === 'undefined') {
+        console.error('[chichi-pui 填词助手] ❌❌❌ GM_getValue 未定义！@grant 权限未生效！请在 Tampermonkey 中重新安装此脚本！');
+    }
 
     (function dumpStorageStatus() {
         try {

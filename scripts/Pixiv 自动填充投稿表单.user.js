@@ -15,6 +15,11 @@
     const STORAGE_KEY = 'pixiv_json_history';
     const MAX_STORED = 10;
 
+    console.log('[Pixiv填充] 🔑 GM权限检测: typeof GM_getValue =', typeof GM_getValue, ', typeof GM_setValue =', typeof GM_setValue);
+    if (typeof GM_setValue === 'undefined') {
+        console.error('[Pixiv填充] ❌❌❌ GM_setValue 未定义！@grant 权限未生效！请在 Tampermonkey 中重新安装此脚本！');
+    }
+
     (function dumpStorageStatus() {
         try {
             const raw = GM_getValue(STORAGE_KEY, null);
