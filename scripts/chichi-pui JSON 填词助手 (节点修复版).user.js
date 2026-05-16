@@ -14,6 +14,23 @@
 
     console.log('[chichi-pui 填词助手] 🚀 脚本已启动，当前页面 URL:', location.href);
 
+    (function dumpStorageStatus() {
+        try {
+            const raw = GM_getValue('pixiv_json_history', null);
+            if (raw === null) {
+                console.log('[chichi-pui 填词助手] 💾 启动储存检查: 暂无 Pixiv JSON 数据');
+            } else {
+                const history = JSON.parse(raw);
+                console.log(`[chichi-pui 填词助手] 💾 启动储存检查: 共 ${history.length} 条记录`);
+                history.forEach((entry, i) => {
+                    console.log(`  [${i}] ID=${entry.id} 时间=${new Date(entry.timestamp).toLocaleString()} 字段=${Object.keys(entry.data).join(',')}`);
+                });
+            }
+        } catch(e) {
+            console.warn('[chichi-pui 填词助手] 💾 启动储存检查异常:', e);
+        }
+    })();
+
     // 辅助函数：通过文本内容查找特定的 label
     function findPromptLabel() {
         // 找到所有 class 为 label 的元素
@@ -82,11 +99,21 @@
     function getStoredData() {
         try {
             const raw = GM_getValue('pixiv_json_history', null);
+            console.log('[chichi-pui 填词助手] 🔍 GM_getValue raw:', raw === null ? 'null (无数据)' : `存在，长度=${raw.length}`);
             if (!raw) return null;
             const history = JSON.parse(raw);
-            if (!Array.isArray(history) || history.length === 0) return null;
-            return history[0].data;
+            if (!Array.isArray(history) || history.length === 0) {
+                console.warn('[chichi-pui 填词助手] ⚠️ 储存数据为空数组或非数组');
+                return null;
+            }
+            const latest = history[0];
+            console.log(`[chichi-pui 填词助手] 📦 储存共 ${history.length} 条，最新 ID=${latest.id}, 时间=${new Date(latest.timestamp).toLocaleString()}`);
+            console.log(`[chichi-pui 填词助手] 📋 最新数据字段:`, Object.keys(latest.data).join(', '));
+            if (latest.data.japanese_title) console.log(`[chichi-pui 填词助手]    japanese_title = "${latest.data.japanese_title}"`);
+            if (latest.data.pixiv_tags) console.log(`[chichi-pui 填词助手]    pixiv_tags = [${latest.data.pixiv_tags.join(', ')}]`);
+            return latest.data;
         } catch(e) {
+            console.error('[chichi-pui 填词助手] ❌ getStoredData 异常:', e);
             return null;
         }
     }
@@ -170,6 +197,7 @@
 
         // 储存填充按钮 - 始终显示
         const hasStored = !!getStoredData();
+        console.log(`[chichi-pui 填词助手] 💾 储存按钮状态: hasStored=${hasStored}`);
 
         const separator = document.createElement('span');
         separator.textContent = '|';

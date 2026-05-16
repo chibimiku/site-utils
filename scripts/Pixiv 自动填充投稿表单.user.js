@@ -15,6 +15,23 @@
     const STORAGE_KEY = 'pixiv_json_history';
     const MAX_STORED = 10;
 
+    (function dumpStorageStatus() {
+        try {
+            const raw = GM_getValue(STORAGE_KEY, null);
+            if (raw === null) {
+                console.log('[Pixiv填充] 💾 启动储存检查: 暂无历史 JSON 数据');
+            } else {
+                const history = JSON.parse(raw);
+                console.log(`[Pixiv填充] 💾 启动储存检查: 共 ${history.length} 条记录`);
+                history.forEach((entry, i) => {
+                    console.log(`  [${i}] ID=${entry.id} 时间=${new Date(entry.timestamp).toLocaleString()} 字段=${Object.keys(entry.data).join(',')}`);
+                });
+            }
+        } catch(e) {
+            console.warn('[Pixiv填充] 💾 启动储存检查异常:', e);
+        }
+    })();
+
     function getStoredHistory() {
         try {
             const raw = GM_getValue(STORAGE_KEY, null);
@@ -27,6 +44,9 @@
 
     function saveJsonToStorage(data) {
         if (!data || typeof data !== 'object') return;
+        console.log('[Pixiv填充] 📝 准备保存JSON，包含字段:', Object.keys(data).join(', '));
+        if (data.japanese_title) console.log(`[Pixiv填充]    japanese_title = "${data.japanese_title}"`);
+        if (data.pixiv_tags) console.log(`[Pixiv填充]    pixiv_tags = [${data.pixiv_tags.join(', ')}]`);
         const history = getStoredHistory();
         const entry = {
             id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
@@ -38,20 +58,28 @@
             history.length = MAX_STORED;
         }
         GM_setValue(STORAGE_KEY, JSON.stringify(history));
-        console.log('[Pixiv填充] 💾 已保存JSON到本地储存，当前共', history.length, '条');
+        console.log(`[Pixiv填充] 💾 已保存JSON到本地储存，当前共 ${history.length} 条，最新 ID=${entry.id}`);
     }
 
     function updateLatestJsonTags(tags) {
-        if (!Array.isArray(tags) || tags.length === 0) return;
+        if (!Array.isArray(tags) || tags.length === 0) {
+            console.warn('[Pixiv填充] 🏷️ updateLatestJsonTags: 无有效标签');
+            return;
+        }
         const history = getStoredHistory();
-        if (history.length === 0) return;
+        if (history.length === 0) {
+            console.warn('[Pixiv填充] 🏷️ updateLatestJsonTags: 储存为空，无法更新');
+            return;
+        }
+        console.log(`[Pixiv填充] 🏷️ 更新前标签: [${(history[0].data.pixiv_tags || []).join(', ')}]`);
         history[0].data.pixiv_tags = tags;
         history[0].timestamp = Date.now();
         GM_setValue(STORAGE_KEY, JSON.stringify(history));
-        console.log('[Pixiv填充] 🏷️ 已更新标签到储存:', tags.join(', '));
+        console.log(`[Pixiv填充] 🏷️ 更新后标签: [${tags.join(', ')}]`);
     }
 
     function extractTagsFromPage() {
+        console.log('[Pixiv填充] 🔍 extractTagsFromPage: 开始提取页面标签...');
         const tagInput = document.querySelector('input[placeholder*="标签"], input[placeholder*="タグ"]');
         if (!tagInput) {
             const inputs = Array.from(document.querySelectorAll('input[type="text"]'));
@@ -67,15 +95,22 @@
 
     function extractTagsFromContainer(inputEl) {
         const inputWrapper = inputEl.closest('div');
-        if (!inputWrapper) return [];
+        if (!inputWrapper) {
+            console.warn('[Pixiv填充] 🔍 extractTagsFromContainer: 未找到 inputWrapper');
+            return [];
+        }
         const tagContainer = inputWrapper.parentElement;
-        if (!tagContainer) return [];
+        if (!tagContainer) {
+            console.warn('[Pixiv填充] 🔍 extractTagsFromContainer: 未找到 tagContainer');
+            return [];
+        }
         const tags = [];
         for (const child of tagContainer.children) {
             if (child === inputWrapper || child.querySelector('input')) continue;
             const text = child.textContent.trim();
             if (text) tags.push(text);
         }
+        console.log(`[Pixiv填充] 🔍 提取到 ${tags.length} 个标签: [${tags.join(', ')}]`);
         return tags;
     }
 
@@ -238,6 +273,7 @@
     document.addEventListener('click', function(e) {
         const btn = e.target.closest('button.charcoal-button');
         if (btn && btn.textContent.trim() === '投稿') {
+            console.log('[Pixiv填充] 🖱️ 检测到投稿按钮点击，开始提取标签...');
             const tags = extractTagsFromPage();
             if (tags.length > 0) {
                 updateLatestJsonTags(tags);
