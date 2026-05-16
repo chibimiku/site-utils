@@ -168,38 +168,46 @@
         btnContainer.appendChild(btn1);
         btnContainer.appendChild(btn2);
 
-        if (getStoredData()) {
-            const separator = document.createElement('span');
-            separator.textContent = '|';
-            separator.style.cssText = 'color: #aaa; margin: 0 4px; line-height: 1.5;';
-            btnContainer.appendChild(separator);
+        // 储存填充按钮 - 始终显示
+        const hasStored = !!getStoredData();
 
-            const btn3 = document.createElement('button');
-            btn3.textContent = '💾 优化版';
-            btn3.type = 'button';
-            btn3.title = '从 Pixiv 储存的 JSON 填充优化版 prompt';
-            btn3.style.cssText = 'padding: 2px 8px; font-size: 12px; cursor: pointer; border-radius: 4px; border: 1px solid #4CAF50; background-color: #e8f5e9; color: #2e7d32; line-height: 1.5;';
-            btn3.addEventListener('click', (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                handleStorageFill('english_description');
-            });
+        const separator = document.createElement('span');
+        separator.textContent = '|';
+        separator.style.cssText = 'color: #aaa; margin: 0 4px; line-height: 1.5;';
+        btnContainer.appendChild(separator);
 
-            const btn4 = document.createElement('button');
-            btn4.textContent = '💾 原版';
-            btn4.type = 'button';
-            btn4.title = '从 Pixiv 储存的 JSON 填充原版 prompt';
-            btn4.style.cssText = 'padding: 2px 8px; font-size: 12px; cursor: pointer; border-radius: 4px; border: 1px solid #FF9800; background-color: #fff3e0; color: #e65100; line-height: 1.5;';
-            btn4.addEventListener('click', (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                handleStorageFill('original_english_description');
-            });
-
-            btnContainer.appendChild(btn3);
-            btnContainer.appendChild(btn4);
-            console.log('[chichi-pui 填词助手] 💾 储存按钮注入完成！');
+        const btn3 = document.createElement('button');
+        btn3.textContent = '💾 优化版';
+        btn3.type = 'button';
+        btn3.title = hasStored ? '从 Pixiv 储存的 JSON 填充优化版 prompt' : '暂无 Pixiv 储存的 JSON 数据';
+        btn3.style.cssText = 'padding: 2px 8px; font-size: 12px; cursor: pointer; border-radius: 4px; border: 1px solid #4CAF50; background-color: #e8f5e9; color: #2e7d32; line-height: 1.5;';
+        if (!hasStored) {
+            btn3.style.opacity = '0.5';
+            btn3.style.cursor = 'not-allowed';
         }
+        btn3.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            handleStorageFill('english_description');
+        });
+
+        const btn4 = document.createElement('button');
+        btn4.textContent = '💾 原版';
+        btn4.type = 'button';
+        btn4.title = hasStored ? '从 Pixiv 储存的 JSON 填充原版 prompt' : '暂无 Pixiv 储存的 JSON 数据';
+        btn4.style.cssText = 'padding: 2px 8px; font-size: 12px; cursor: pointer; border-radius: 4px; border: 1px solid #FF9800; background-color: #fff3e0; color: #e65100; line-height: 1.5;';
+        if (!hasStored) {
+            btn4.style.opacity = '0.5';
+            btn4.style.cursor = 'not-allowed';
+        }
+        btn4.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            handleStorageFill('original_english_description');
+        });
+
+        btnContainer.appendChild(btn3);
+        btnContainer.appendChild(btn4);
 
         // 将按钮容器追加到 label 内部
         label.appendChild(btnContainer);
