@@ -108,34 +108,60 @@
     function extractTagsFromPage() {
         console.log('[Pixiv填充] 🔍 extractTagsFromPage: 开始提取页面标签...');
         const tagInput = document.querySelector('input[placeholder*="标签"], input[placeholder*="タグ"]');
-        if (!tagInput) {
-            const inputs = Array.from(document.querySelectorAll('input[type="text"]'));
-            const altInput = inputs.find(input =>
-                input.className.toLowerCase().includes('tag') ||
-                (input.parentElement && input.parentElement.className.toLowerCase().includes('tag'))
-            );
-            if (!altInput) return [];
+        if (tagInput) {
+            return extractTagsFromContainer(tagInput);
+        }
+        const inputs = Array.from(document.querySelectorAll('input[type="text"]'));
+        const altInput = inputs.find(input =>
+            input.className && input.className.toLowerCase().includes('tag') ||
+            (input.parentElement && input.parentElement.className && input.parentElement.className.toLowerCase().includes('tag'))
+        );
+        if (altInput) {
             return extractTagsFromContainer(altInput);
         }
-        return extractTagsFromContainer(tagInput);
+        console.warn('[Pixiv填充] 🔍 未找到标签输入框，尝试直接扫描 tag 元素...');
+        return scanAllTagElements();
+    }
+
+    function scanAllTagElements() {
+        const candidates = document.querySelectorAll('[class*="tag"], [class*="Tag"]');
+        const seen = new Set();
+        const tags = [];
+        for (const el of candidates) {
+            if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') continue;
+            const text = cleanTagText(el.textContent);
+            if (text && !seen.has(text)) {
+                seen.add(text);
+                tags.push(text);
+            }
+        }
+        console.log(`[Pixiv填充] 🔍 scanAllTagElements: 扫描到 ${tags.length} 个标签`);
+        return tags;
+    }
+
+    function cleanTagText(raw) {
+        return raw.replace(/[×✕✖🗙✗⨯☓🗴]/g, '').replace(/\s+/g, '').trim();
     }
 
     function extractTagsFromContainer(inputEl) {
         const inputWrapper = inputEl.closest('div');
         if (!inputWrapper) {
             console.warn('[Pixiv填充] 🔍 extractTagsFromContainer: 未找到 inputWrapper');
-            return [];
+            return scanAllTagElements();
         }
         const tagContainer = inputWrapper.parentElement;
         if (!tagContainer) {
             console.warn('[Pixiv填充] 🔍 extractTagsFromContainer: 未找到 tagContainer');
-            return [];
+            return scanAllTagElements();
         }
         const tags = [];
         for (const child of tagContainer.children) {
             if (child === inputWrapper || child.querySelector('input')) continue;
-            const text = child.textContent.trim();
+            const text = cleanTagText(child.textContent);
             if (text) tags.push(text);
+        }
+        if (tags.length === 0) {
+            console.warn('[Pixiv填充] 🔍 extractTagsFromContainer: 容器中未提取到标签，已清理的文本可检查上方 child 内容');
         }
         console.log(`[Pixiv填充] 🔍 提取到 ${tags.length} 个标签: [${tags.join(', ')}]`);
         return tags;
