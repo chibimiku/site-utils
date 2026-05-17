@@ -1,4 +1,4 @@
-// ==UserScript==
+﻿// ==UserScript==
 // @name         Pixiv投稿 & chichi-pui填词 联动助手
 // @namespace    http://tampermonkey.net/
 // @version      1.0
@@ -190,6 +190,48 @@
     // 悬浮特效
     btn.onmouseover = () => btn.style.transform = 'scale(1.05)';
     btn.onmouseout = () => btn.style.transform = 'scale(1)';
+    btn.setAttribute('draggable', 'false');
+
+    // 拖拽高亮样式
+    let dragCounter = 0;
+    btn.addEventListener('dragenter', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dragCounter++;
+        btn.style.backgroundColor = '#1d7ab3';
+        btn.style.transform = 'scale(1.08)';
+        btn.style.boxShadow = '0 4px 20px rgba(0, 150, 250, 0.6)';
+    });
+    btn.addEventListener('dragleave', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dragCounter--;
+        if (dragCounter <= 0) {
+            dragCounter = 0;
+            btn.style.backgroundColor = '#0096fa';
+            btn.style.transform = 'scale(1)';
+            btn.style.boxShadow = '0 4px 12px rgba(0, 150, 250, 0.3)';
+        }
+    });
+    btn.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        e.dataTransfer.dropEffect = 'copy';
+    });
+    btn.addEventListener('drop', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dragCounter = 0;
+        btn.style.backgroundColor = '#0096fa';
+        btn.style.transform = 'scale(1)';
+        btn.style.boxShadow = '0 4px 12px rgba(0, 150, 250, 0.3)';
+        const file = e.dataTransfer.files[0];
+        if (!file) return;
+        console.log('[Pixiv填充] 📁 拖入文件:', file.name);
+        const text = await file.text();
+        await performFill(text);
+    });
+
     document.body.appendChild(btn);
 
     // 突破 React 的 input 状态管理来设值
@@ -226,99 +268,96 @@
         return false;
     }
 
-    // 主执行逻辑
+    // 通用填充逻辑（剪贴板和拖拽共用）
+    async function performFill(text) {
+        if (!text) throw new Error("内容为空");
+        const data = JSON.parse(text);
+
+        btn.textContent = '\u23F3 正在填充...';
+        btn.style.backgroundColor = '#fca311';
+
+        const titleInput = document.querySelector('input[placeholder="\u6807\u9898"]');
+        if (titleInput && data.japanese_title) {
+            setReactInputValue(titleInput, data.japanese_title);
+        }
+
+        clickOptionByTexts(['\u5168\u5E74\u9F84', '\u5168\u5E74\u9F62']);
+
+        await new Promise(resolve => setTimeout(resolve, 200));
+        const sexualNoneInput = document.querySelector('input[name="sexual"][value="false"]');
+        if (sexualNoneInput) {
+            const label = sexualNoneInput.closest('label');
+            if (label) {
+                label.click();
+            } else {
+                sexualNoneInput.click();
+            }
+        } else {
+            console.warn('\u6027\u63CF\u5199 -> \u65E0 not found');
+        }
+
+        const aiSections = Array.from(document.querySelectorAll('div')).filter(el =>
+            el.textContent.includes('AI\u751F\u6210\u4F5C\u54C1') || el.textContent.includes('AI\u751F\u6210')
+        );
+        if (aiSections.length > 0) {
+            const targetArea = aiSections[aiSections.length - 1];
+            const yesLabels = Array.from(targetArea.querySelectorAll('span, div, label')).filter(el =>
+                ['\u662F', '\u306F\u3044'].includes(el.textContent.trim()) && el.children.length === 0
+            );
+            if (yesLabels.length > 0) {
+                let clickable = yesLabels[0];
+                while (clickable && clickable !== document.body) {
+                    if (getComputedStyle(clickable).cursor === 'pointer' || clickable.tagName === 'LABEL') {
+                        clickable.click();
+                        break;
+                    }
+                    clickable = clickable.parentElement;
+                }
+            }
+        }
+
+        if (data.pixiv_tags && Array.isArray(data.pixiv_tags)) {
+            let tagInput = document.querySelector('input[placeholder*="\u6807\u7B7E"], input[placeholder*="\u30BF\u30B0"]');
+            if (!tagInput) {
+                const inputs = Array.from(document.querySelectorAll('input[type="text"]'));
+                tagInput = inputs.find(input =>
+                    input.className.toLowerCase().includes('tag') ||
+                    (input.parentElement && input.parentElement.className.toLowerCase().includes('tag'))
+                );
+            }
+
+            if (tagInput) {
+                tagInput.focus();
+                for (const tag of data.pixiv_tags) {
+                    setReactInputValue(tagInput, tag);
+                    simulateEnter(tagInput);
+                    await new Promise(resolve => setTimeout(resolve, 200));
+                }
+                tagInput.blur();
+            } else {
+                console.warn('tag input not found');
+            }
+        }
+
+        saveJsonToStorage(data);
+        btn.textContent = '\u2705 填充完成！';
+        btn.style.backgroundColor = '#2a9d8f';
+        setTimeout(() => {
+            btn.textContent = '\uD83D\uDCE5 填充 JSON 数据';
+            btn.style.backgroundColor = '#0096fa';
+        }, 2500);
+    }
+
+    // 点击按钮 -> 读剪贴板
     btn.addEventListener('click', async () => {
         try {
-            // 1. 读取剪贴板数据
             const text = await navigator.clipboard.readText();
-            if (!text) throw new Error("剪贴板为空");
-            const data = JSON.parse(text);
-
-            btn.textContent = '⏳ 正在填充...';
-            btn.style.backgroundColor = '#fca311';
-
-            // 2. 填充标题
-            const titleInput = document.querySelector('input[placeholder="标题"]');
-            if (titleInput && data.japanese_title) {
-                setReactInputValue(titleInput, data.japanese_title);
-            }
-
-            // 3. 选择“全年龄”或“年龄限制”
-            //clickOptionByTexts(['全年龄', '全年齢', '年龄限制', '年齢制限']); // 根据实际需求调整这里的文字
-            clickOptionByTexts(['全年龄', '全年齢']);
-
-            // 3.5 延时 200ms 等待界面展开，然后选择“性描写 -> 无”
-            await new Promise(resolve => setTimeout(resolve, 200));
-            const sexualNoneInput = document.querySelector('input[name="sexual"][value="false"]');
-            if (sexualNoneInput) {
-                const label = sexualNoneInput.closest('label');
-                if (label) {
-                    label.click();
-                } else {
-                    sexualNoneInput.click();
-                }
-            } else {
-                console.warn("未能定位到'性描写 -> 无'的单选框，DOM可能未完全加载");
-            }
-
-            // 4. 选择“AI生成作品 -> 是”
-            const aiSections = Array.from(document.querySelectorAll('div')).filter(el =>
-                el.textContent.includes('AI生成作品') || el.textContent.includes('AI生成')
-            );
-            if (aiSections.length > 0) {
-                const targetArea = aiSections[aiSections.length - 1];
-                const yesLabels = Array.from(targetArea.querySelectorAll('span, div, label')).filter(el =>
-                    ['是', 'はい'].includes(el.textContent.trim()) && el.children.length === 0
-                );
-                if (yesLabels.length > 0) {
-                    let clickable = yesLabels[0];
-                    while (clickable && clickable !== document.body) {
-                        if (getComputedStyle(clickable).cursor === 'pointer' || clickable.tagName === 'LABEL') {
-                            clickable.click();
-                            break;
-                        }
-                        clickable = clickable.parentElement;
-                    }
-                }
-            }
-
-            // 5. 循环输入标签
-            if (data.pixiv_tags && Array.isArray(data.pixiv_tags)) {
-                let tagInput = document.querySelector('input[placeholder*="标签"], input[placeholder*="タグ"]');
-                if (!tagInput) {
-                    const inputs = Array.from(document.querySelectorAll('input[type="text"]'));
-                    tagInput = inputs.find(input =>
-                        input.className.toLowerCase().includes('tag') ||
-                        (input.parentElement && input.parentElement.className.toLowerCase().includes('tag'))
-                    );
-                }
-
-                if (tagInput) {
-                    tagInput.focus();
-                    for (const tag of data.pixiv_tags) {
-                        setReactInputValue(tagInput, tag);
-                        simulateEnter(tagInput);
-                        await new Promise(resolve => setTimeout(resolve, 200));
-                    }
-                    tagInput.blur();
-                } else {
-                    console.warn("未能在页面上定位到标签输入框");
-                }
-            }
-
-            // 完成提示
-            saveJsonToStorage(data);
-            btn.textContent = '✅ 填充完成！';
-            btn.style.backgroundColor = '#2a9d8f';
-            setTimeout(() => {
-                btn.textContent = '📥 填充 JSON 数据';
-                btn.style.backgroundColor = '#0096fa';
-            }, 2500);
-
+            if (!text) throw new Error('clipboard empty');
+            await performFill(text);
         } catch (err) {
             console.error(err);
-            alert('读取或解析失败！请确保你已经复制了包含正确 JSON 格式的数据。\n错误信息: ' + err.message);
-            btn.textContent = '📥 填充 JSON 数据';
+            alert('read failed: ' + err.message);
+            btn.textContent = '\uD83D\uDCE5 填充 JSON 数据';
             btn.style.backgroundColor = '#0096fa';
         }
     });
