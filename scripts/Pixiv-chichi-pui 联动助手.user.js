@@ -395,6 +395,31 @@
         }
     }
 
+    async function fillTagsSequentially(tags) {
+        if (!Array.isArray(tags) || tags.length === 0) return 0;
+        const tagInput = document.querySelector('input[placeholder*="タグを入力"]');
+        if (!tagInput) {
+            console.warn('[联动助手] ⚠️ 未找到标签输入框 (placeholder*="タグを入力")');
+            return 0;
+        }
+        tagInput.focus();
+        for (let i = 0; i < tags.length; i++) {
+            tagInput.value = tags[i];
+            tagInput.dispatchEvent(new Event('input', { bubbles: true }));
+            tagInput.dispatchEvent(new KeyboardEvent('keypress', {
+                key: 'Enter',
+                keyCode: 13,
+                code: 'Enter',
+                which: 13,
+                charCode: 13,
+                bubbles: true
+            }));
+            await new Promise(resolve => setTimeout(resolve, 300));
+        }
+        tagInput.blur();
+        return tags.length;
+    }
+
     function handleStorageFill(promptKey) {
         console.log(`[联动助手] 储存填充，目标字段: ${promptKey}`);
         try {
@@ -428,6 +453,13 @@
                 console.warn(`[联动助手] ⚠️ 储存 JSON 缺少 ${promptKey}`);
                 alert(`储存 JSON 中缺少 [${promptKey}] 字段。`);
             }
+
+            if (data.pixiv_tags && data.pixiv_tags.length > 0) {
+                fillTagsSequentially(data.pixiv_tags).then(count => {
+                    console.log(`[联动助手] ✅ 储存 → ${count} 个标签`);
+                });
+            }
+
         } catch (error) {
             console.error('[联动助手] 储存填充异常:', error);
             alert('操作失败：无法读取本地储存。');
