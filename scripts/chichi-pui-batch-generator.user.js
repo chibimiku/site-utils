@@ -1,10 +1,12 @@
 // ==UserScript==
 // @name         chichi-pui 批量生成
 // @namespace    https://github.com/chibimiku/site-utils
-// @version      1.0
+// @version      1.03
 // @description  在 chichi-pui 生成页面左侧添加批量提示词输入面板，支持自动排队生成并持久化进度
 // @author       chibimiku
+// @match        https://pui.chichi-pui.com/generator/
 // @match        https://pui.chichi-pui.com/generator/?page=generator
+// @match        https://www.chichi-pui.com/generator/5pmidol/*
 // @grant        none
 // ==/UserScript==
 
@@ -14,6 +16,8 @@
   const STORAGE_KEY = 'chichi-pui-batch-progress';
   const WAIT_AFTER_GENERATE_MS = 1000;
   const GENERATE_TIMEOUT_MS = 300000;
+  const isIdolGenerator = location.hostname === 'www.chichi-pui.com';
+  if (isIdolGenerator && location.pathname !== '/generator/5pmidol/') return;
 
   let isRunning = false;
   let stopRequested = false;
@@ -30,10 +34,11 @@
     }
   }
 
-  function saveProgress(prompts, currentIndex) {
+  function saveProgress(prompts, currentIndex, pending = false) {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
       prompts,
       currentIndex,
+      pending,
       updatedAt: Date.now()
     }));
   }
@@ -76,42 +81,201 @@
   }
 
   function setPromptInputValue(el, value) {
+    const prototype = el.tagName === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype;
     const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
-      window.HTMLTextAreaElement.prototype, 'value'
+      prototype, 'value'
     ).set;
     nativeInputValueSetter.call(el, value);
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
-  function waitForImageChange(img, previousSrc, timeoutMs) {
-    return new Promise((resolve, reject) => {
-      if (img.src !== previousSrc) {
-        resolve(img.src);
-        return;
+  function isVisible(el) {
+    return el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+  }
+
+  function findIdolControls() {
+    const editable = 'textarea, input[type="text"], input:not([type])';
+    const inputs = [...document.querySelectorAll(editable)].filter(el =>
+      !el.closest('#chichi-pui-batch-panel') && !el.readOnly && isVisible(el)
+    );
+    const promptName = /prompt|プロンプト|呪文/i;
+    const positiveInputs = [];
+    const otherTextareas = [];
+    for (const input of inputs) {
+      const labels = Array.from(input.labels || [], label => label.textContent);
+      const fieldLabel = input.closest('.field')?.querySelector('label')?.textContent;
+      const description = [input.id, input.name, input.placeholder, input.getAttribute('aria-label'), fieldLabel, ...labels].join(' ');
+      if (/negative|ネガティブ|除外/i.test(description)) continue;
+      if (promptName.test(description)) positiveInputs.push(input);
+      if (input.tagName === 'TEXTAREA') otherTextareas.push(input);
+    }
+
+    const candidates = positiveInputs.length ? positiveInputs : otherTextareas;
+    const promptInput = candidates.length === 1 ? candidates[0] : null;
+    const generateLabel = /^(?:(?:画像|イラスト)を?\s*|\d+枚\s*)?生成(?:する|開始)?(?:$|\s|[（(：:])/;
+    const buttons = [...document.querySelectorAll('button, input[type="submit"], [role="button"]')].filter(el =>
+      isVisible(el) && !el.closest('#chichi-pui-batch-panel') &&
+      [el.getAttribute('aria-label'), el.tagName === 'INPUT' ? el.value : el.textContent].some(label =>
+        label && generateLabel.test(label.trim().replace(/^(?:auto_awesome|add_photo_alternate|image)\s*/, ''))
+      )
+    );
+    const formButtons = promptInput?.form ? buttons.filter(button =>
+      button.form === promptInput.form || promptInput.form.contains(button)
+    ) : [];
+    const generateBtn = formButtons.length === 1 ? formButtons[0] : buttons.length === 1 ? buttons[0] : null;
+    return { promptInput, generateBtn };
+  }
+
+  function idolButtonBusy(button) {
+    return button.matches(':disabled, [aria-disabled="true"], [aria-busy="true"], .is-loading') ||
+      /生成中|生成しています/.test(button.textContent);
+  }
+
+  function idolResultSources() {
+    return [...document.querySelectorAll(
+      'img[class*="result_generated_image"], [class*="generator"][class*="result"] img, img[class*="generator"][class*="result"]'
+    )].filter(img => img.complete && img.naturalWidth > 0 && isVisible(img))
+      .map(img => img.currentSrc || img.src)
+      .filter(src => src && !/generating|placeholder|loading/i.test(src));
+  }
+
+  function findIdolDialog() {
+    return [...document.querySelectorAll('dialog[open], .modal.is-active, [role="dialog"][aria-modal="true"]')]
+      .find(isVisible);
+  }
+
+  async function waitForIdolGeneration(button, previousSources) {
+    const started = Date.now();
+    let sawBusy = idolButtonBusy(button);
+    while (Date.now() - started < GENERATE_TIMEOUT_MS) {
+      const current = button.isConnected ? button : findIdolControls().generateBtn;
+      const busy = current && idolButtonBusy(current);
+      sawBusy ||= Boolean(busy);
+
+      const error = [...document.querySelectorAll('[role="alert"], .notification.is-danger, .help.is-danger')]
+        .find(el => isVisible(el) && /失敗|エラー|不足|できません|上限/.test(el.textContent));
+      if (error) throw new Error(error.textContent.trim());
+
+      const receivedImage = idolResultSources().some(src => !previousSources.includes(src));
+      const dialog = findIdolDialog();
+      if (dialog && !receivedImage && !/生成中|生成しています/.test(dialog.textContent)) {
+        throw new Error('页面弹出对话框，请先处理');
       }
+      if (!busy && (receivedImage || (!dialog && !previousSources.length && sawBusy && current))) return;
+
+      await delay(250);
+    }
+    throw new Error('未确认本次生成结果，请检查页面后再继续');
+  }
+
+  async function runIdolPrompt(prompt, recordAttempt) {
+    const { promptInput, generateBtn } = findIdolControls();
+    if (findIdolDialog()) throw new Error('页面有未关闭的对话框，请先处理');
+    if (!promptInput) throw new Error('未找到唯一的正向提示词输入框');
+    if (!generateBtn) throw new Error('未找到唯一的生成按钮');
+    if (promptInput.disabled || idolButtonBusy(generateBtn)) throw new Error('生成表单暂不可用');
+
+    setPromptInputValue(promptInput, prompt);
+    await delay(300);
+    if (stopRequested) return false;
+
+    const current = findIdolControls();
+    if (current.promptInput?.value !== prompt || !current.generateBtn || idolButtonBusy(current.generateBtn) || findIdolDialog()) {
+      throw new Error('页面未接受提示词或生成按钮不可用');
+    }
+    const previousSources = idolResultSources();
+    recordAttempt();
+    current.generateBtn.click();
+    await waitForIdolGeneration(current.generateBtn, previousSources);
+    return true;
+  }
+
+  function waitForResultImage(timeoutMs) {
+    return new Promise((resolve) => {
+      const start = Date.now();
+      const check = () => {
+        const img = findResultImage();
+        if (img && img.src) {
+          resolve(img);
+          return;
+        }
+        if (Date.now() - start >= timeoutMs) {
+          resolve(null);
+          return;
+        }
+        setTimeout(check, 500);
+      };
+      check();
+    });
+  }
+
+  function waitForImageStabilize(img, timeoutMs, stableMs = 5000) {
+    return new Promise((resolve, reject) => {
+      let lastSrc = img.src;
+      let stableTimer = null;
+      let resolved = false;
+
+      function onStable() {
+        if (resolved) return;
+        resolved = true;
+        observer.disconnect();
+        clearTimeout(timeoutTimer);
+        resolve(lastSrc);
+      }
+
+      function resetStable() {
+        if (stableTimer) clearTimeout(stableTimer);
+        if (lastSrc.includes('generating')) return;
+        stableTimer = setTimeout(onStable, stableMs);
+      }
+
       const observer = new MutationObserver((mutations) => {
         for (const m of mutations) {
           if (m.type === 'attributes' && m.attributeName === 'src') {
-            if (img.src !== previousSrc) {
-              observer.disconnect();
-              resolve(img.src);
-              return;
+            if (img.src !== lastSrc) {
+              lastSrc = img.src;
+              resetStable();
             }
           }
         }
       });
+
       observer.observe(img, { attributes: true, attributeFilter: ['src'] });
-      const timer = setTimeout(() => {
+
+      const timeoutTimer = setTimeout(() => {
+        if (resolved) return;
+        resolved = true;
         observer.disconnect();
+        if (stableTimer) clearTimeout(stableTimer);
         reject(new Error('生成超时'));
       }, timeoutMs);
-      const origResolve = resolve;
-      resolve = (val) => {
-        clearTimeout(timer);
-        origResolve(val);
-      };
+
+      resetStable();
     });
+  }
+
+  function dismissModals() {
+    const closeSelectors = [
+      '.modal.is-active .modal-close',
+      '.modal.is-active .delete',
+      '.modal.is-active button.close',
+      '.modal.is-active .modal-background',
+      '[role="dialog"] .close',
+      '[role="dialog"] button[aria-label="close" i]',
+      '.overlay .close',
+    ];
+    for (const sel of closeSelectors) {
+      const el = document.querySelector(sel);
+      if (el) {
+        el.click();
+        return;
+      }
+    }
+    const activeModals = document.querySelectorAll('.modal.is-active');
+    for (const modal of activeModals) {
+      modal.classList.remove('is-active');
+    }
   }
 
   function delay(ms) {
@@ -119,14 +283,15 @@
   }
 
   async function runBatch(prompts, startIndex) {
-    const generateBtn = findGenerateButton();
-    const promptInput = findPromptInput();
+    if (isRunning || startIndex >= prompts.length) return;
+    const generateBtn = isIdolGenerator ? null : findGenerateButton();
+    const promptInput = isIdolGenerator ? null : findPromptInput();
 
-    if (!generateBtn) {
+    if (!isIdolGenerator && !generateBtn) {
       alert('未找到生成按钮，请确认页面已加载完成');
       return;
     }
-    if (!promptInput) {
+    if (!isIdolGenerator && !promptInput) {
       alert('未找到提示词输入框，请确认页面已加载完成');
       return;
     }
@@ -135,41 +300,53 @@
     stopRequested = false;
     updatePanelState('running');
 
-    for (let i = startIndex; i < prompts.length; i++) {
-      if (stopRequested) break;
-      const prompt = prompts[i].trim();
-      if (!prompt) continue;
+    let i = startIndex;
+    try {
+      if (isIdolGenerator) saveProgress(prompts, i);
+      for (; i < prompts.length && !stopRequested; i++) {
+        const prompt = prompts[i].trim();
+        if (!prompt) continue;
+        updateProgress(i, prompts.length);
 
-      updateProgress(i, prompts.length);
-
-      setPromptInputValue(promptInput, prompt);
-      await delay(300);
-
-      const resultImg = findResultImage();
-      const previousSrc = resultImg ? resultImg.src : '';
-
-      generateBtn.click();
-      saveProgress(prompts, i);
-
-      try {
-        if (resultImg) {
-          await waitForImageChange(resultImg, previousSrc, GENERATE_TIMEOUT_MS);
-        } else {
-          await delay(5000);
+        if (isIdolGenerator) {
+          const completed = await runIdolPrompt(prompt, () => saveProgress(prompts, i, true));
+          if (!completed) break;
+          saveProgress(prompts, i + 1);
+          await delay(WAIT_AFTER_GENERATE_MS);
+          continue;
         }
-        await delay(WAIT_AFTER_GENERATE_MS);
-      } catch (e) {
-        console.warn('[chichi-pui批量] 生成可能失败，继续下一个:', e.message);
-        await delay(2000);
-      }
-    }
 
-    if (!stopRequested) {
-      clearProgress();
-      updateProgress(prompts.length, prompts.length);
+        setPromptInputValue(promptInput, prompt);
+        await delay(300);
+        if (stopRequested) break;
+
+        dismissModals();
+        await delay(200);
+        if (stopRequested) break;
+
+        generateBtn.click();
+        saveProgress(prompts, i);
+
+        try {
+          const resultImg = await waitForResultImage(10000);
+          if (resultImg) {
+            await waitForImageStabilize(resultImg, GENERATE_TIMEOUT_MS);
+          }
+          await delay(WAIT_AFTER_GENERATE_MS);
+        } catch (e) {
+          console.warn('[chichi-pui批量] 生成可能失败，继续下一个:', e.message);
+          await delay(2000);
+        }
+      }
+
+      if (i === prompts.length) clearProgress();
+      updateProgress(i, prompts.length, i === prompts.length ? '已完成' : '已停止');
+    } catch (error) {
+      updateProgress(i, prompts.length, `第 ${i + 1} 行已暂停：${error.message}`);
+    } finally {
+      isRunning = false;
+      updatePanelState('idle');
     }
-    isRunning = false;
-    updatePanelState('idle');
   }
 
   function stopBatch() {
@@ -183,10 +360,11 @@
     panel.id = 'chichi-pui-batch-panel';
     Object.assign(panel.style, {
       position: 'fixed',
-      top: '20px',
+      top: isIdolGenerator ? '80px' : '220px',
       left: '20px',
       width: '320px',
-      maxHeight: 'calc(100vh - 40px)',
+      maxWidth: 'calc(100vw - 72px)',
+      maxHeight: isIdolGenerator ? 'calc(100vh - 116px)' : 'calc(100vh - 40px)',
       backgroundColor: 'rgba(30, 30, 40, 0.95)',
       color: '#eee',
       borderRadius: '12px',
@@ -229,6 +407,7 @@
 
     const progressBar = document.createElement('div');
     progressBar.id = 'chichi-pui-batch-progress';
+    progressBar.setAttribute('role', 'status');
     progressBar.style.cssText = 'font-size:12px;text-align:center;color:#aaa;min-height:18px;';
     panel.appendChild(progressBar);
 
@@ -237,6 +416,7 @@
 
     function makeBtn(text, bgColor, onClick) {
       const btn = document.createElement('button');
+      btn.type = 'button';
       btn.textContent = text;
       Object.assign(btn.style, {
         flex: '1',
@@ -254,61 +434,64 @@
       return btn;
     }
 
-    btnRow.appendChild(makeBtn('▶ 开始生成', '#4CAF50', () => {
+    const startButton = makeBtn('▶ 开始生成', '#4CAF50', () => {
       const lines = textarea.value.split('\n').map(l => l.trim()).filter(Boolean);
       if (lines.length === 0) {
         alert('请先输入提示词');
         return;
       }
       runBatch(lines, 0);
-    }));
+    });
+    startButton.id = 'chichi-pui-batch-start';
+    btnRow.appendChild(startButton);
 
-    if (saved && saved.currentIndex < saved.prompts.length) {
-      btnRow.appendChild(makeBtn('⏩ 继续进度', '#FF9800', () => {
-        const lines = textarea.value.split('\n').map(l => l.trim()).filter(Boolean);
-        if (lines.length === 0) {
-          alert('请先输入提示词');
-          return;
-        }
-        if (!confirm(`将从第 ${saved.currentIndex + 1}/${lines.length} 个继续，确定吗？`)) return;
-        runBatch(lines, saved.currentIndex);
-      }));
-    }
+    const resumeButton = makeBtn('⏩ 继续进度', '#FF9800', () => {
+      const progress = getProgress();
+      if (!progress) return;
+      const lines = textarea.value.split('\n').map(l => l.trim()).filter(Boolean);
+      if (lines.length <= progress.currentIndex) {
+        alert(`请保留从第 ${progress.currentIndex + 1} 行开始的待处理提示词`);
+        return;
+      }
+      const pending = progress.pending ? ' 上一次提交结果未知，继续可能重新生成这一行。' : '';
+      if (!confirm(`将从第 ${progress.currentIndex + 1}/${lines.length} 行继续。${pending}`)) return;
+      runBatch(lines, progress.currentIndex);
+    });
+    resumeButton.id = 'chichi-pui-batch-resume';
+    btnRow.appendChild(resumeButton);
 
-    btnRow.appendChild(makeBtn('⏹ 停止', '#f44336', stopBatch));
+    const stopButton = makeBtn('⏹ 停止', '#f44336', stopBatch);
+    stopButton.id = 'chichi-pui-batch-stop';
+    btnRow.appendChild(stopButton);
     panel.appendChild(btnRow);
 
-    if (saved && saved.currentIndex < saved.prompts.length) {
-      const savedInfo = document.createElement('div');
-      savedInfo.style.cssText = 'font-size:11px;color:#888;text-align:center;';
-      const ago = Math.floor((Date.now() - saved.updatedAt) / 60000);
-      savedInfo.textContent = `上次进度: ${saved.currentIndex}/${saved.prompts.length} (${ago}分钟前)`;
-      panel.appendChild(savedInfo);
-    }
-
     document.body.appendChild(panel);
+    updatePanelState('idle');
 
     if (saved && saved.currentIndex < saved.prompts.length) {
-      updateProgress(saved.currentIndex, saved.prompts.length);
+      updateProgress(saved.currentIndex, saved.prompts.length, '可继续');
     }
   }
 
-  function updateProgress(current, total) {
+  function updateProgress(current, total, status = '') {
     const bar = document.getElementById('chichi-pui-batch-progress');
     if (bar) {
-      bar.textContent = `进度: ${current}/${total}`;
+      bar.textContent = `进度: ${current}/${total}${status ? ` · ${status}` : ''}`;
     }
   }
 
   function updatePanelState(state) {
     const panel = document.getElementById('chichi-pui-batch-panel');
     if (!panel) return;
-    if (state === 'running') {
-      panel.style.opacity = '0.85';
-    } else {
-      panel.style.opacity = '1';
-      updateProgress(0, 0);
-    }
+    const running = state === 'running';
+    const saved = getProgress();
+    panel.style.opacity = running ? '0.85' : '1';
+    panel.querySelector('#chichi-pui-batch-textarea').disabled = running;
+    panel.querySelector('#chichi-pui-batch-start').disabled = running;
+    const resumeButton = panel.querySelector('#chichi-pui-batch-resume');
+    resumeButton.disabled = running;
+    resumeButton.hidden = !saved || saved.currentIndex >= saved.prompts.length;
+    panel.querySelector('#chichi-pui-batch-stop').disabled = !running;
   }
 
   function init() {

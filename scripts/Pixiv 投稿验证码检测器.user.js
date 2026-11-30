@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Pixiv 投稿验证码检测器
 // @namespace    http://tampermonkey.net/
-// @version      2.34
-// @description  在 Pixiv 投稿页检测 reCAPTCHA 验证码，有验证码时自动定时刷新，验证码消失时发送通知。
+// @version      2.35
+// @description  在 Pixiv 投稿页检测验证码和上传框，验证码或页面加载异常时定时刷新，页面恢复后发送通知。
 // @author       AI Assistant
 // @match        https://www.pixiv.net/illustration/create*
 // @grant        GM_notification
@@ -49,7 +49,55 @@
     const COOKIE_KEY_PERM_ALERTED = 'pixiv_captcha_perm_alerted'; // 避免重复弹 alert
     const REFRESH_INTERVAL_MS = 60000; // 1 分钟
     const CAPTCHA_WAIT_TIMEOUT_S = 10;
+    const FORM_WAIT_TIMEOUT_MS = 30000; // 慢加载最多等 30 秒，缺失上传框不算无验证码
     const CHECK_INTERVAL_MS = 500;
+
+    function hasUploadForm() {
+        return !!document.querySelector('input[type="file"]');
+    }
+
+    function hasDraft() {
+        const title = document.querySelector('input[placeholder="标题"], input[placeholder*="タイトル"]');
+        return !!(title && title.value.trim()) || Array.from(document.querySelectorAll('input[type="file"]'))
+            .some(input => input.files && input.files.length > 0);
+    }
+
+    // 错误页不清除验证码历史，也不改动服务端任务；刷新后仍可继续原来的检测。
+    function recoverUnavailablePage() {
+        const marker = document.getElementById('__pixiv_captcha_status');
+        if (marker) marker.setAttribute('data-captcha', 'unknown');
+        const notice = document.createElement('div');
+        notice.id = '__pixiv_page_recovery';
+        Object.assign(notice.style, {
+            position: 'fixed', top: '48px', right: '20px', zIndex: '99999',
+            padding: '10px 16px', background: '#e63946', color: '#fff', borderRadius: '8px'
+        });
+        document.body.appendChild(notice);
+        const deadline = Date.now() + REFRESH_INTERVAL_MS;
+        const timer = setInterval(function() {
+            if (!location.pathname.startsWith('/illustration/create') || hasDraft()) {
+                clearInterval(timer);
+                notice.remove();
+                warn('已离开投稿页或存在已填写内容，取消异常页刷新');
+                return;
+            }
+            if (hasUploadForm()) {
+                clearInterval(timer);
+                notice.remove();
+                log('上传框已恢复，重新检测验证码');
+                main();
+                return;
+            }
+            const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+            notice.textContent = 'Pixiv 投稿页加载异常，' + remaining + ' 秒后刷新重试';
+            if (remaining === 0) {
+                clearInterval(timer);
+                location.reload();
+            }
+        }, 1000);
+        notice.textContent = 'Pixiv 投稿页加载异常，60 秒后刷新重试';
+        warn('30 秒内未出现上传框，启动异常页刷新倒计时');
+    }
 
     // ==================== 统一日志 ====================
 
@@ -71,7 +119,7 @@
 
     // ==================== 启动诊断 ====================
 
-    log('===== 脚本已加载 v2.2 =====');
+    log('===== 脚本已加载 v2.35 =====');
     log('当前 URL: ' + location.href);
     log('Notification API: ' + ('Notification' in window ? '可用, permission=' + Notification.permission : '不可用'));
     log('GM 储存: notify=' + GM_getValue(COOKIE_KEY_NOTIFY, '<空>') + ' detected=' + GM_getValue(COOKIE_KEY_DETECTED, '<空>'));
@@ -86,9 +134,9 @@
             return true;
         }
 
-        const captchaEl = document.querySelector('.cf-turnstile, [class*="captcha"], [id*="captcha"]');
-        // 排除我们自己的标记元素，避免误判
-        if (captchaEl && captchaEl.id !== '__pixiv_captcha_status') {
+        const captchaEl = Array.from(document.querySelectorAll('.cf-turnstile, [class*="captcha"], [id*="captcha"]'))
+            .find(el => el.id !== '__pixiv_captcha_status');
+        if (captchaEl) {
             log('检测到其他验证码元素: ' + captchaEl.tagName + '.' + captchaEl.className + (captchaEl.id ? ' #' + captchaEl.id : ''));
             return true;
         }
@@ -142,7 +190,7 @@
     function tryRequestPermission() {
         return new Promise(function(resolve) {
             if (!('Notification' in window) || Notification.permission !== 'default') {
-                resolve(Notification.permission);
+                resolve('Notification' in window ? Notification.permission : 'unavailable');
                 return;
             }
 
@@ -185,15 +233,18 @@
                 resolve(found);
             };
 
-            let elapsed = 0;
+            const startedAt = Date.now();
             const intervalId = setInterval(function() {
-                elapsed += CHECK_INTERVAL_MS;
+                const elapsed = Date.now() - startedAt;
                 if (detectCaptcha()) {
                     log('轮询检测到验证码 (耗时 ' + (elapsed / 1000).toFixed(1) + 's)');
                     done(true);
-                } else if (elapsed >= CAPTCHA_WAIT_TIMEOUT_S * 1000) {
-                    log('等待超时 (' + CAPTCHA_WAIT_TIMEOUT_S + 's)，未检测到验证码');
+                } else if (elapsed >= CAPTCHA_WAIT_TIMEOUT_S * 1000 && hasUploadForm()) {
+                    log('上传框已就绪，未检测到验证码');
                     done(false);
+                } else if (elapsed >= FORM_WAIT_TIMEOUT_MS) {
+                    warn('上传框加载超时，页面可能报错，保持验证码状态 unknown');
+                    done(null);
                 }
             }, CHECK_INTERVAL_MS);
 
@@ -241,6 +292,11 @@
 
         const hasCaptcha = await waitForCaptchaRender();
         log('waitForCaptchaRender 返回: ' + hasCaptcha);
+
+        if (hasCaptcha === null) {
+            recoverUnavailablePage();
+            return;
+        }
 
         if (!hasCaptcha) {
             log('>>> 分支: 无验证码 <<<');

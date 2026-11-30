@@ -15,3 +15,6 @@ scripts/data/
 scripts/server_config.json
 **/server_config.json
 !**/server_config.example.json
+
+# 诊断包（含订单等个人数据，不提交）
+debug/

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         chichi-pui JSON 填词助手 (节点修复版)
 // @namespace    http://tampermonkey.net/
-// @version      1.0
+// @version      1.01
 // @description  在chichi-pui上传页面通过读取剪贴板或Pixiv储存的JSON快速填充标题和提示词 - 通过文本内容定位Label
 // @author       Gemini
 // @match        https://www.chichi-pui.com/posts/upload/*

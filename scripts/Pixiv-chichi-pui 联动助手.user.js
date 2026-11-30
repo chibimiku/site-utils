@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Pixiv投稿 & chichi-pui填词 联动助手
 // @namespace    http://tampermonkey.net/
-// @version      1.39
+// @version      1.40
 // @description  统一脚本：Pixiv端从剪贴板JSON填充投稿表单并自动储存，chichi-pui端从储存读取JSON一键填充标题和提示词
 // @author       Gemini
 // @match        https://www.pixiv.net/illustration/create*
@@ -482,7 +482,7 @@
             }
             if (!elemFound) {
                 console.warn(`[Pixiv填充 ${ts()}] 阶段A 超时(${Date.now()-t0}ms)，标记元素始终未创建。检测器脚本可能未安装或未运行。假定无验证码。`);
-                // 不阻塞流程，但加一条额外等待让检测器有更多时间
+                // 检测器未安装时，后续仍必须检查真实上传框。
                 await new Promise(r => setTimeout(r, 3000));
             }
 
@@ -504,7 +504,7 @@
 
                 console.log(`[Pixiv填充 ${ts()}] 阶段B [${i}/${VALUE_WAIT_MAX}] data-captcha="${v}"`);
 
-                if (v === 'unknown') {
+                if (v !== 'true' && v !== 'false') {
                     if (i % 4 === 0) console.log(`[Pixiv填充 ${ts()}] 阶段B [${i}/${VALUE_WAIT_MAX}] 检测器仍在扫描中(unknown)，已等${(i*0.5).toFixed(1)}s...`);
                     continue;
                 }
@@ -518,7 +518,13 @@
             if (!valueReady) {
                 const m = document.getElementById('__pixiv_captcha_status');
                 const v = m ? m.getAttribute('data-captcha') : null;
-                console.warn(`[Pixiv填充 ${ts()}] 阶段B 超时(${Date.now()-t1}ms)，最终: ${m ? 'data-captcha=' + v : '元素不存在'}。假定无验证码。`);
+                console.warn(`[Pixiv填充 ${ts()}] 阶段B 超时(${Date.now()-t1}ms)，最终: ${m ? 'data-captcha=' + v : '元素不存在'}`);
+                if (m) {
+                    uploadBtn.textContent = '⏳ 页面检测未就绪，等待重试';
+                    uploadBtn.style.backgroundColor = '#fca311';
+                    pixivUploadBusy = false;
+                    return;
+                }
             }
 
             console.log(`[Pixiv填充 ${ts()}] ===== 验证码判定: ${captchaDetected ? '有' : '无'} =====`);
@@ -535,6 +541,16 @@
                 return;
             }
             console.log('[Pixiv填充] 无验证码, 继续流程');
+
+            // 没有验证码不代表页面正常：Pixiv 错误页也可能没有任何表单。
+            // 在取任务、注入图片、修改 uploading 状态之前退出，交给检测器恢复页面。
+            if (!document.querySelector('input[type="file"]')) {
+                console.warn('[Pixiv填充] 投稿页上传框未加载，等待验证码检测器恢复页面');
+                uploadBtn.textContent = '⚠️ 投稿页异常，等待恢复';
+                uploadBtn.style.backgroundColor = '#e63946';
+                pixivUploadBusy = false;
+                return;
+            }
 
             // Step 2: 检查后台服务健康状态
             console.log('[Pixiv填充] 🏥 检查后台服务状态...');
