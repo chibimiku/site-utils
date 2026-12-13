@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         chichi-pui JSON 填词助手 (节点修复版)
 // @namespace    http://tampermonkey.net/
-// @version      1.01
-// @description  在chichi-pui上传页面通过读取剪贴板或Pixiv储存的JSON快速填充标题和提示词 - 通过文本内容定位Label
+// @version      1.02
+// @description  在chichi-pui上传页面通过读取剪贴板或Pixiv储存的JSON快速填充标题和提示词，并按 age_limit 主动选择年齢制限 - 通过文本内容定位Label
 // @author       Gemini
 // @match        https://www.chichi-pui.com/posts/upload/*
 // @grant        GM_setValue
@@ -56,6 +56,68 @@
         return null; // 没找到
     }
 
+    // ===== 年齢制限（age_limit）=====
+    // 页面单选框：1=全年齢 / 4=R-15 / 2=R-18 / 3=R-18G
+    const AGE_LIMIT_LABELS = { '1': '全年齢', '4': 'R-15', '2': 'R-18', '3': 'R-18G' };
+
+    // 把 JSON 里的 age_limit 归一化成单选框的 value；缺失/无法识别 → 全年齢(1)
+    function resolveAgeLimitValue(raw) {
+        if (raw === null || raw === undefined) return '1';
+        if (typeof raw === 'number') {
+            const n = String(raw);
+            if (AGE_LIMIT_LABELS[n]) return n;
+        }
+        const s = String(raw).trim().toLowerCase().replace(/[\s_\-]+/g, '');
+        if (!s) return '1';
+        if (['1', '2', '3', '4'].includes(s)) return s;
+        if (/r18g|18g/.test(s)) return '3';                 // R-18G 必须先判，否则会被 R-18 抢走
+        if (/r18|18\+|adult|nsfw|r18a/.test(s)) return '2';
+        if (/r15|15\+|mild|slight/.test(s)) return '4';
+        if (/全年|全年齢|general|all|safe|none|noage|g$/.test(s)) return '1';
+        console.warn(`[chichi-pui 填词助手] ⚠️ 无法识别 age_limit 值 "${raw}"，回落全年齢`);
+        return '1';
+    }
+
+    // 一定要主动点选一次：页面默认勾选的是上一次投稿的结果，不能靠默认值
+    function applyAgeLimit(data, source) {
+        const pick = (obj) => (obj && typeof obj === 'object')
+            ? (obj.age_limit !== undefined ? obj.age_limit : obj.ageLimit)
+            : undefined;
+        let raw = pick(data);
+        // 兼容 { metadata: { age_limit: ... } } 这种封装
+        if (raw === undefined && data && typeof data === 'object' && data.metadata) raw = pick(data.metadata);
+        const value = resolveAgeLimitValue(raw);
+
+        const radios = Array.from(document.querySelectorAll('input[type="radio"][name="age_limit"]'));
+        if (radios.length === 0) {
+            console.warn('[chichi-pui 填词助手] ⚠️ 页面未找到 name="age_limit" 单选框，跳过年齢制限设置');
+            return null;
+        }
+
+        const target = radios.find(r => r.value === value)
+            || radios.find(r => r.value === '1')
+            || radios[0];
+
+        // 先摘掉所有选中态，再点目标项，避免沿用上一次投稿的结果
+        radios.forEach(r => { if (r.checked) r.checked = false; });
+        target.click();
+        if (!target.checked) {
+            target.checked = true;
+            target.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+
+        const label = AGE_LIMIT_LABELS[target.value] || target.value;
+        console.log(`[chichi-pui 填词助手] 🎯 年齢制限已主动选择: ${label} (value=${target.value}, 来源=${source}, age_limit=${raw === undefined ? '缺失' : JSON.stringify(raw)})`);
+
+        const badge = document.getElementById('cp-age-limit-status');
+        if (badge) {
+            badge.textContent = `🎯 ${label}`;
+            badge.style.color = target.value === '1' ? '#2e7d32' : '#c62828';
+        }
+        return label;
+    }
+
     // 核心填充逻辑
     async function handleFill(promptKey) {
         console.log(`[chichi-pui 填词助手] 点击了填充按钮，目标字段: ${promptKey}`);
@@ -101,6 +163,9 @@
                 console.warn(`[chichi-pui 填词助手] ⚠️ JSON 中缺少 ${promptKey} 字段`);
                 alert(`填充提示：JSON 数据中缺少 [${promptKey}] 字段。`);
             }
+
+            // 年齢制限：按 age_limit 主动选一次（缺字段即全年齢）
+            applyAgeLimit(data, '剪贴板');
 
         } catch (error) {
             console.error('[chichi-pui 填词助手] 剪贴板读取异常:', error);
@@ -163,6 +228,9 @@
                 console.warn(`[chichi-pui 填词助手] ⚠️ 储存 JSON 中缺少 ${promptKey} 字段`);
                 alert(`填充提示：储存的 JSON 数据中缺少 [${promptKey}] 字段。`);
             }
+
+            // 年齢制限：按 age_limit 主动选一次（缺字段即全年齢）
+            applyAgeLimit(data, 'GM 储存');
 
         } catch (error) {
             console.error('[chichi-pui 填词助手] 储存填充异常:', error);
@@ -248,6 +316,14 @@
 
         btnContainer.appendChild(btn3);
         btnContainer.appendChild(btn4);
+
+        // 年齢制限状态徽标（填充后显示实际选中的档位）
+        const ageBadge = document.createElement('span');
+        ageBadge.id = 'cp-age-limit-status';
+        ageBadge.textContent = '🎯 年齢制限: —';
+        ageBadge.title = '填充时依据 JSON 的 age_limit 主动选择：1=全年齢 4=R-15 2=R-18 3=R-18G';
+        ageBadge.style.cssText = 'font-size: 12px; color: #999; line-height: 1.5; margin-left: 6px;';
+        btnContainer.appendChild(ageBadge);
 
         // 将按钮容器追加到 label 内部
         label.appendChild(btnContainer);

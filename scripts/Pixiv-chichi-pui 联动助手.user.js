@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Pixiv投稿 & chichi-pui填词 联动助手
 // @namespace    http://tampermonkey.net/
-// @version      1.40
-// @description  统一脚本：Pixiv端从剪贴板JSON填充投稿表单并自动储存，chichi-pui端从储存读取JSON一键填充标题和提示词
+// @version      1.42
+// @description  统一脚本：Pixiv端从剪贴板JSON填充投稿表单并自动储存，chichi-pui端从储存读取JSON一键填充标题和提示词（含按 age_limit 主动选择年齢制限）
 // @author       Gemini
 // @match        https://www.pixiv.net/illustration/create*
 // @match        https://www.pixiv.net/users/*
@@ -120,6 +120,77 @@
     const SERVER_BASE = 'http://127.0.0.1:18765';
     const KEY_PENDING_UPLOAD = 'pixiv_pending_upload_uuid';
     const KEY_PENDING_CONFIRM = 'pixiv_pending_confirm_uuids';
+
+    // 轮询只探测，真正执行时才占位（包括组里只剩一张的情况）。
+    function fetchPending(platform, claim = 'never') {
+        return fetch(`${SERVER_BASE}/api/queue/latest-pending?platform=${platform}&claim=${claim}&with_base64=0`, {
+            cache: 'no-store'
+        });
+    }
+
+    async function setSubmissionStatus(platform, submission, status) {
+        // 兼容旧版 Pixiv 储存的单个 UUID。
+        const { uuid, group_id, uuids } = typeof submission === 'string' ? { uuid: submission } : submission;
+        const body = { platform, status };
+        if (group_id) {
+            if (!uuids?.length) throw new Error('缺少本次投稿的 UUID 列表');
+            body.uuids = uuids;
+        }
+        const target = group_id ? 'group/' + encodeURIComponent(group_id) : encodeURIComponent(uuid);
+        const response = await fetch(SERVER_BASE + '/api/queue/' + target + '/status', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        if (!response.ok) throw new Error('状态更新失败 HTTP ' + response.status);
+        const result = await response.json();
+        if (result.code !== 0 || (group_id && !uuids.every(id => result.uuids?.includes(id)))) {
+            throw new Error('服务端未确认全部记录更新成功');
+        }
+    }
+
+    async function releaseSubmission(platform, submission) {
+        try {
+            await setSubmissionStatus(platform, submission, 'pending');
+        } catch (err) {
+            console.error('退回待投稿失败，请在 Publish Server 检查', submission, err);
+        }
+    }
+
+    async function injectSubmission(platform, data, button) {
+        // 以本次响应为准，保持服务端页序，不再按 group_id 二次查询。
+        const pages = data.group_id ? data.group_items : [data];
+        if (!pages?.length || (data.group_size && data.group_size !== pages.length)) {
+            throw new Error('服务端返回的分组图片不完整');
+        }
+        const submission = { uuid: data.uuid, group_id: data.group_id, uuids: pages.map(page => page.uuid) };
+        try {
+            const dt = new DataTransfer();
+            for (const page of pages) {
+                button.textContent = `⏳ 加载图片 ${dt.files.length + 1}/${pages.length}`;
+                const response = await fetch(SERVER_BASE + '/api/queue/' + encodeURIComponent(page.uuid) + '/image?platform=' + platform);
+                if (!response.ok) throw new Error('获取图片失败 ' + page.uuid + ' HTTP ' + response.status);
+                const blob = await response.blob();
+                if (!blob.size) throw new Error('图片为空 ' + page.uuid);
+                const name = (page.publish_image_path || page.image_path)?.split(/[/\\]/).pop() || page.uuid + '.jpg';
+                dt.items.add(new File([blob], name, { type: blob.type || 'image/jpeg' }));
+            }
+
+            const input = document.querySelector('input[type="file"][multiple]') ||
+                document.querySelector('input[type="file"]');
+            if (!input || input.disabled) throw new Error('未找到可用的图片上传框');
+            if (pages.length > 1 && !input.multiple) throw new Error('当前上传框不支持多图，已停止投稿');
+            input.files = dt.files;
+            if (input.files.length !== pages.length) throw new Error('上传框中的图片数量不完整');
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            console.log('已注入本次投稿图片', submission);
+            return submission;
+        } catch (err) {
+            await releaseSubmission(platform, submission);
+            throw err;
+        }
+    }
+
 
     /** 检查后台服务是否在线 (GET /api/queue?per_page=1, 3s 超时) */
     async function checkServerHealth() {
@@ -432,21 +503,6 @@
         return false;
     }
 
-    /** 向 Pixiv 投稿页的 file input 注入图片 File 对象 */
-    function injectImageToPage(blob, filename) {
-        const fileInput = document.querySelector('input[type="file"]');
-        if (!fileInput) {
-            console.error('[Pixiv填充] \u274C 未找到文件上传 input');
-            throw new Error('未找到文件上传输入框，请确认当前在 Pixiv 投稿页面。');
-        }
-        const file = new File([blob], filename, { type: blob.type || 'image/jpeg' });
-        const dt = new DataTransfer();
-        dt.items.add(file);
-        fileInput.files = dt.files;
-        fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-        console.log(`[Pixiv填充] \uD83D\uDDBC\uFE0F 图片已注入页面: ${filename} (${blob.type}, ${blob.size} bytes)`);
-    }
-
     /** 从 Server 加载最新一条待上传数据，完成图片注入 + 元数据填充 + 状态更新 */
     let pixivUploadBusy = false;
 
@@ -459,7 +515,7 @@
         console.log('[Pixiv填充] 🟢 状态机 → BUSY');
         uploadBtn.textContent = '⏳ 加载中...';
         uploadBtn.style.backgroundColor = '#fca311';
-
+        let submission;
         try {
             // Step 0: 等待验证码检测器完成初始化并获取稳定状态
             // 注意：检测器需要最多 10 秒 (CAPTCHA_WAIT_TIMEOUT_S) 扫描验证码，
@@ -566,8 +622,7 @@
             }
 
             // Step 3: 拉取最新待上传数据
-            console.log(`[Pixiv填充] 🌐 GET ${SERVER_BASE}/api/queue/latest-pending?platform=pixiv`);
-            const resp = await fetch(`${SERVER_BASE}/api/queue/latest-pending?platform=pixiv`);
+            const resp = await fetchPending('pixiv', 'always');
             console.log(`[Pixiv填充] 🌐 响应: ${resp.status} ${resp.statusText}`);
 
             if (!resp.ok) {
@@ -591,41 +646,14 @@
             console.log(`  pixiv_status  = ${data.pixiv_status}`);
             console.log(`  metadata  = ${data.metadata ? Object.keys(data.metadata).join(', ') : 'null'}`);
 
-            // Step 3: 获取图片 Blob
-            console.log(`[Pixiv填充] \uD83C\uDF10 GET ${SERVER_BASE}/api/queue/${data.uuid}/image`);
-            const imgResp = await fetch(`${SERVER_BASE}/api/queue/${data.uuid}/image`);
-            if (!imgResp.ok) {
-                throw new Error(`获取图片失败: ${imgResp.status} ${imgResp.statusText}`);
-            }
-            const blob = await imgResp.blob();
-            console.log(`[Pixiv填充] \uD83D\uDDBC\uFE0F 图片 Blob 获取成功: type=${blob.type}, size=${blob.size}`);
-
-            // Step 5: 注入图片到页面
-            const filename = data.image_path.split(/[/\\]/).pop() || 'upload.jpg';
-            injectImageToPage(blob, filename);
-
-            // Step 6: 标记服务端状态为 uploading（不是 uploaded！等用户投稿完成后再确认）
-            console.log(`[Pixiv填充] 🌐 PUT ${SERVER_BASE}/api/queue/${data.uuid}/status → uploading`);
-            const statusResp = await fetch(`${SERVER_BASE}/api/queue/${data.uuid}/status`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ platform: 'pixiv', status: 'uploading' })
-            });
-            if (statusResp.ok) {
-                console.log('[Pixiv填充] ✅ 服务器状态已更新为 uploading');
-            } else {
-                console.warn(`[Pixiv填充] ⚠️ 更新服务器状态失败: ${statusResp.status} ${statusResp.statusText}`);
-            }
-
-            // Step 7: 保存 uuid 到本地储存，供用户首页确认上传完成
-            GM_setValue(KEY_PENDING_UPLOAD, data.uuid);
-            console.log(`[Pixiv填充] 💾 已保存待确认 uuid: ${data.uuid}`);
+            submission = await injectSubmission('pixiv', data, uploadBtn);
 
             // 填表前二次检查验证码（可能在拉数据期间弹出）
             if (hasCaptcha()) {
                 console.warn('[Pixiv填充] ⚠️ 填表前检测到验证码，放弃填充，等待验证码检测器刷新页面');
                 uploadBtn.textContent = '⚠️ 有验证码，等待刷新';
                 uploadBtn.style.backgroundColor = '#e63946';
+                await releaseSubmission('pixiv', submission);
                 pixivUploadBusy = false;
                 console.log('[Pixiv填充] ⚪ 状态机 → IDLE（验证码中断）');
                 return;
@@ -643,13 +671,15 @@
             // Step 9: 查找并自动点击投稿按钮（等待 React 启用按钮）
             console.log('[Pixiv填充] ⏳ 等待 Pixiv 投稿按钮就绪...');
             let submitBtn = null;
-            for (let i = 0; i < 30; i++) { // 最多等 15 秒
+            const maxChecks = Math.max(30, submission.uuids.length * 10);
+            for (let i = 0; i < maxChecks; i++) {
                 await new Promise(resolve => setTimeout(resolve, 500));
                 // 每次检查也顺带检查验证码（静默，loop 内避免重复详细日志）
                 if (hasCaptcha(true)) {
                     console.warn('[Pixiv填充] ⚠️ 按钮等待期间检测到验证码，放弃等待，等待验证码检测器刷新页面');
                     uploadBtn.textContent = '⚠️ 有验证码，等待刷新';
                     uploadBtn.style.backgroundColor = '#e63946';
+                    await releaseSubmission('pixiv', submission);
                     pixivUploadBusy = false;
                     console.log('[Pixiv填充] ⚪ 状态机 → IDLE（验证码中断）');
                     return;
@@ -666,13 +696,20 @@
             }
 
             if (submitBtn) {
+                GM_setValue(KEY_PENDING_UPLOAD, submission);
                 console.log(`[Pixiv填充] 🖱️ 自动点击投稿按钮: ${submitBtn.textContent.trim()} disabled=${submitBtn.disabled}`);
                 uploadBtn.textContent = '✅ 已提交，等待跳转...';
                 uploadBtn.style.backgroundColor = '#2a9d8f';
                 submitBtn.click();
                 // 保持 BUSY 状态，等页面跳转后自然清除
             } else {
-                console.warn('[Pixiv填充] ⚠️ 15s 内未找到可用投稿按钮，保持 BUSY 等待人工介入');
+                console.warn('[Pixiv填充] 投稿按钮尚未就绪，等待人工介入');
+                document.addEventListener('click', function onManualPost(event) {
+                    const button = event.target.closest('button[data-variant="Primary"][data-full-width="true"]');
+                    if (!button || button.disabled || button.textContent.trim() !== '投稿') return;
+                    document.removeEventListener('click', onManualPost, true);
+                    GM_setValue(KEY_PENDING_UPLOAD, submission);
+                }, true);
                 uploadBtn.textContent = '⚠️ 投稿按钮未就绪';
                 uploadBtn.style.backgroundColor = '#e63946';
                 // 关键：不重置 BUSY，防止轮询覆盖当前表单
@@ -681,6 +718,10 @@
 
         } catch (err) {
             console.error('[Pixiv填充] ❌ 加载失败:', err);
+            if (submission) {
+                uploadBtn.textContent = '⚠️ 已载入图片，请检查表单';
+                return;
+            }
             uploadBtn.textContent = '📤 加载待上传数据';
             uploadBtn.style.backgroundColor = '#e76f51';
             pixivUploadBusy = false;
@@ -731,7 +772,7 @@
             console.log(`[Pixiv填充] 🚀 首次轮询检查 | 循环: ${loopOn ? '🟢ON' : '🔴OFF'} | BUSY: ${pixivUploadBusy}`);
             if (!loopOn || pixivUploadBusy) return;
             try {
-                const resp = await fetch(`${SERVER_BASE}/api/queue/latest-pending?platform=pixiv`);
+                const resp = await fetchPending('pixiv');
                 if (!resp.ok) { console.warn(`[Pixiv填充] ⚠️ 首次检查异常: ${resp.status}`); return; }
                 const json = await resp.json();
                 if (json.code !== 0) {
@@ -759,7 +800,7 @@
             }
 
             try {
-                const resp = await fetch(`${SERVER_BASE}/api/queue/latest-pending?platform=pixiv`);
+                const resp = await fetchPending('pixiv');
                 if (!resp.ok) {
                     console.warn(`[Pixiv填充] ⚠️ 轮询请求异常: ${resp.status}`);
                     return;
@@ -940,51 +981,24 @@
         // 先重试之前积压的待确认
         await retryPendingConfirms();
 
-        const pendingUuid = GM_getValue(KEY_PENDING_UPLOAD, null);
-        if (!pendingUuid) {
-            console.log('[Pixiv填充] ℹ️ 无待确认上传，跳过');
+        const pending = GM_getValue(KEY_PENDING_UPLOAD, null);
+        if (!pending) return;
+        const online = await checkServerHealth();
+        try {
+            if (!online) throw new Error('服务离线');
+            await setSubmissionStatus('pixiv', pending, 'uploaded');
+        } catch (err) {
+            console.warn('[Pixiv填充] 上传确认失败，加入待确认队列', err);
+            for (const uuid of pending.uuids || [pending]) addToPendingConfirm(uuid);
+            GM_deleteValue(KEY_PENDING_UPLOAD);
+            updateStatusIndicator(!online, getPendingConfirmCount());
             return;
         }
-
-        console.log(`[Pixiv填充] 🔍 发现待确认上传: uuid=${pendingUuid}`);
-        const online = await checkServerHealth();
-
-        if (online) {
-            try {
-                const resp = await fetch(`${SERVER_BASE}/api/queue/${pendingUuid}/status`, {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ platform: 'pixiv', status: 'uploaded' })
-                });
-                if (resp.ok) {
-                    console.log(`[Pixiv填充] ✅ 上传确认完成: ${pendingUuid} → uploaded`);
-                    GM_deleteValue(KEY_PENDING_UPLOAD);
-                    updateStatusIndicator(false, getPendingConfirmCount());
-
-                    // 自动回跳投稿页（实验性）
-                    if (FEATURE_PIXIV_AUTO_LOOP && GM_getValue('flag_pixiv_auto_loop', false)) {
-                        console.log('[Pixiv填充] 🔄 自动循环已开启，3秒后跳回投稿页...');
-                        await new Promise(resolve => setTimeout(resolve, 3000));
-                        window.location.href = 'https://www.pixiv.net/illustration/create';
-                        return;
-                    }
-                } else {
-                    console.warn(`[Pixiv填充] ⚠️ 确认失败 (${resp.status})，加入待确认队列`);
-                    addToPendingConfirm(pendingUuid);
-                    GM_deleteValue(KEY_PENDING_UPLOAD);
-                    updateStatusIndicator(false, getPendingConfirmCount());
-                }
-            } catch (e) {
-                console.warn(`[Pixiv填充] ⚠️ 确认异常: ${e.message}，加入待确认队列`);
-                addToPendingConfirm(pendingUuid);
-                GM_deleteValue(KEY_PENDING_UPLOAD);
-                updateStatusIndicator(false, getPendingConfirmCount());
-            }
-        } else {
-            console.log('[Pixiv填充] ⚠️ 服务离线，加入待确认队列');
-            const count = addToPendingConfirm(pendingUuid);
-            GM_deleteValue(KEY_PENDING_UPLOAD);
-            updateStatusIndicator(true, count);
+        GM_deleteValue(KEY_PENDING_UPLOAD);
+        updateStatusIndicator(false, getPendingConfirmCount());
+        if (FEATURE_PIXIV_AUTO_LOOP && GM_getValue('flag_pixiv_auto_loop', false)) {
+            await new Promise(resolve => setTimeout(resolve, 3000));
+            window.location.href = 'https://www.pixiv.net/illustration/create';
         }
     })();
 
@@ -1051,21 +1065,6 @@
     chichiAutoBtn.onmouseover = () => chichiAutoBtn.style.transform = 'scale(1.05)';
     chichiAutoBtn.onmouseout = () => chichiAutoBtn.style.transform = 'scale(1)';
 
-    /** chichi-pui 页面注入图片 File */
-    function chichiInjectImage(blob, filename) {
-        const fileInput = document.querySelector('input[type="file"]');
-        if (!fileInput) {
-            console.error('[chichi-pui] ❌ 未找到文件上传 input');
-            throw new Error('未找到文件上传输入框');
-        }
-        const file = new File([blob], filename, { type: blob.type || 'image/jpeg' });
-        const dt = new DataTransfer();
-        dt.items.add(file);
-        fileInput.files = dt.files;
-        fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-        console.log(`[chichi-pui] 🖼️ 图片已注入: ${filename} (${blob.type}, ${blob.size} bytes)`);
-    }
-
     /** 查找 chichi-pui 投稿按钮 */
     function findSubmitButton() {
         // 优先匹配 type="submit"
@@ -1091,7 +1090,7 @@
         chichiAutoBtn.textContent = '⏳ 加载中...';
         chichiAutoBtn.style.backgroundColor = '#fca311';
         const uploadPageUrl = location.href;
-
+        let submission;
         try {
             // Step 1: 检查服务状态
             console.log('[chichi-pui] 🏥 检查后台服务状态...');
@@ -1106,8 +1105,7 @@
             }
 
             // Step 2: 拉取最新待上传数据
-            console.log(`[chichi-pui] 🌐 GET ${SERVER_BASE}/api/queue/latest-pending?platform=chichipui`);
-            const resp = await fetch(`${SERVER_BASE}/api/queue/latest-pending?platform=chichipui`);
+            const resp = await fetchPending('chichipui', 'always');
             if (!resp.ok) throw new Error(`Server 返回错误: ${resp.status}`);
             const respJson = await resp.json();
             if (respJson.code !== 0) {
@@ -1121,22 +1119,7 @@
             const data = respJson.data;
             console.log(`[chichi-pui] 📦 获取到: uuid=${data.uuid} metadata=${data.metadata ? '存在' : 'null'}`);
 
-            // Step 3: 获取图片
-            console.log(`[chichi-pui] 🌐 GET ${SERVER_BASE}/api/queue/${data.uuid}/image`);
-            const imgResp = await fetch(`${SERVER_BASE}/api/queue/${data.uuid}/image`);
-            if (!imgResp.ok) throw new Error(`获取图片失败: ${imgResp.status}`);
-            const blob = await imgResp.blob();
-
-            // Step 4: 注入图片
-            const filename = data.image_path.split(/[/\\]/).pop() || 'upload.jpg';
-            chichiInjectImage(blob, filename);
-
-            // Step 5: 标记 uploading
-            await fetch(`${SERVER_BASE}/api/queue/${data.uuid}/status`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ platform: 'chichipui', status: 'uploading' })
-            }).catch(e => console.warn('[chichi-pui] ⚠️ 状态更新异常:', e));
+            submission = await injectSubmission('chichipui', data, chichiAutoBtn);
 
             // Step 6: 填充元数据
             if (data.metadata && typeof data.metadata === 'object') {
@@ -1173,27 +1156,38 @@
                         console.log(`[chichi-pui] ✅ ${tags.length} 个标签已填入`);
                     }
                 }
+                // 年齢制限：按 metadata.age_limit 主动选一次（缺字段即全年齢）
+                applyAgeLimit(data.metadata, 'Server 队列');
             } else {
                 console.log('[chichi-pui] ℹ️ 无元数据，跳过表单填充');
+                // 即使没有元数据也主动选一次，避免沿用上一次投稿的年齢制限
+                applyAgeLimit(null, 'Server 队列（无元数据）');
             }
 
-            // Step 7: 保存 redirect 目标 + uuid + 自动点击投稿
-            GM_setValue(KEY_PENDING_POST_REDIRECT, JSON.stringify({
+            // 等页面处理完图片，再保存本次投稿记录。
+            let submitBtn;
+            const maxChecks = Math.max(15, submission.uuids.length * 5);
+            for (let i = 0; i < maxChecks; i++) {
+                await new Promise(resolve => setTimeout(resolve, 1000));
+                submitBtn = findSubmitButton();
+                if (submitBtn && !submitBtn.disabled) break;
+            }
+            const saveSubmission = () => GM_setValue(KEY_PENDING_POST_REDIRECT, JSON.stringify({
+                ...submission,
                 redirect_target: uploadPageUrl,
-                uuid: data.uuid,
                 submit_ts: Date.now()
             }));
-            console.log(`[chichi-pui] 💾 已保存回跳目标: ${uploadPageUrl}, uuid: ${data.uuid}`);
-            // 验证储存
-            const verify = GM_getValue(KEY_PENDING_POST_REDIRECT, null);
-            console.log(`[chichi-pui] ✅ 储存验证: ${verify ? '成功 (' + verify.substring(0, 80) + '...)' : '失败!'}`);
-
-            // 等待页面渲染
-            await new Promise(resolve => setTimeout(resolve, 1000));
-
-            const submitBtn = findSubmitButton();
-            if (!submitBtn) throw new Error('未找到投稿按钮');
-            console.log('[chichi-pui] 🖱️ 自动点击投稿按钮...');
+            if (!submitBtn || submitBtn.disabled) {
+                document.addEventListener('click', function onManualPost(event) {
+                    const button = findSubmitButton();
+                    if (!button || button.disabled || !button.contains(event.target)) return;
+                    document.removeEventListener('click', onManualPost, true);
+                    saveSubmission();
+                }, true);
+                chichiAutoBtn.textContent = '⚠️ 投稿按钮未就绪，请手动投稿';
+                return;
+            }
+            saveSubmission();
             submitBtn.click();
 
             // 等待页面跳转，不在此处标记 uploaded（由帖子页完成）
@@ -1204,6 +1198,10 @@
         } catch (err) {
             console.error('[chichi-pui] ❌ 自动投稿失败:', err);
             alert('自动投稿失败: ' + err.message);
+            if (submission) {
+                chichiAutoBtn.textContent = '⚠️ 已载入图片，请检查表单';
+                return;
+            }
             chichiAutoBtn.textContent = '📤 自动投稿（Server）';
             chichiAutoBtn.style.backgroundColor = '#7c3aed';
             chichiPuiUploadBusy = false;
@@ -1225,7 +1223,7 @@
         console.log(`[chichi-pui] 🚀 首次轮询检查 | 循环: ${loopOn ? '🟢ON' : '🔴OFF'} | BUSY: ${chichiPuiUploadBusy}`);
         if (!loopOn || chichiPuiUploadBusy) return;
         try {
-            const resp = await fetch(`${SERVER_BASE}/api/queue/latest-pending?platform=chichipui`);
+            const resp = await fetchPending('chichipui');
             if (!resp.ok) {
                 console.warn(`[chichi-pui] ⚠️ 首次检查异常: ${resp.status}`);
                 return;
@@ -1255,7 +1253,7 @@
         }
 
         try {
-            const resp = await fetch(`${SERVER_BASE}/api/queue/latest-pending?platform=chichipui`);
+            const resp = await fetchPending('chichipui');
             if (!resp.ok) {
                 console.warn(`[chichi-pui] ⚠️ 轮询请求异常: ${resp.status}`);
                 return;
@@ -1281,6 +1279,68 @@
             }
         }
         return null;
+    }
+
+    // ===== 年齢制限（age_limit）=====
+    // 页面单选框：1=全年齢 / 4=R-15 / 2=R-18 / 3=R-18G
+    const AGE_LIMIT_LABELS = { '1': '全年齢', '4': 'R-15', '2': 'R-18', '3': 'R-18G' };
+
+    // 把 JSON 里的 age_limit 归一化成单选框的 value；缺失/无法识别 → 全年齢(1)
+    function resolveAgeLimitValue(raw) {
+        if (raw === null || raw === undefined) return '1';
+        if (typeof raw === 'number') {
+            const n = String(raw);
+            if (AGE_LIMIT_LABELS[n]) return n;
+        }
+        const s = String(raw).trim().toLowerCase().replace(/[\s_\-]+/g, '');
+        if (!s) return '1';
+        if (['1', '2', '3', '4'].includes(s)) return s;
+        if (/r18g|18g/.test(s)) return '3';                 // R-18G 必须先判，否则会被 R-18 抢走
+        if (/r18|18\+|adult|nsfw|r18a/.test(s)) return '2';
+        if (/r15|15\+|mild|slight/.test(s)) return '4';
+        if (/全年|全年齢|general|all|safe|none|noage|g$/.test(s)) return '1';
+        console.warn(`[联动助手] ⚠️ 无法识别 age_limit 值 "${raw}"，回落全年齢`);
+        return '1';
+    }
+
+    // 一定要主动点选一次：页面默认勾选的是上一次投稿的结果，不能靠默认值
+    function applyAgeLimit(data, source) {
+        const pick = (obj) => (obj && typeof obj === 'object')
+            ? (obj.age_limit !== undefined ? obj.age_limit : obj.ageLimit)
+            : undefined;
+        let raw = pick(data);
+        // 兼容 { metadata: { age_limit: ... } } 这种封装
+        if (raw === undefined && data && typeof data === 'object' && data.metadata) raw = pick(data.metadata);
+        const value = resolveAgeLimitValue(raw);
+
+        const radios = Array.from(document.querySelectorAll('input[type="radio"][name="age_limit"]'));
+        if (radios.length === 0) {
+            console.warn('[联动助手] ⚠️ 页面未找到 name="age_limit" 单选框，跳过年齢制限设置');
+            return null;
+        }
+
+        const target = radios.find(r => r.value === value)
+            || radios.find(r => r.value === '1')
+            || radios[0];
+
+        // 先摘掉所有选中态，再点目标项，避免沿用上一次投稿的结果
+        radios.forEach(r => { if (r.checked) r.checked = false; });
+        target.click();
+        if (!target.checked) {
+            target.checked = true;
+            target.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+
+        const label = AGE_LIMIT_LABELS[target.value] || target.value;
+        console.log(`[chichi-pui] 🎯 年齢制限已主动选择: ${label} (value=${target.value}, 来源=${source}, age_limit=${raw === undefined ? '缺失' : JSON.stringify(raw)})`);
+
+        const badge = document.getElementById('cp-age-limit-status');
+        if (badge) {
+            badge.textContent = `🎯 ${label}`;
+            badge.style.color = target.value === '1' ? '#2e7d32' : '#c62828';
+        }
+        return label;
     }
 
     async function handleClipboardFill(promptKey) {
@@ -1327,6 +1387,9 @@
                 console.warn(`[联动助手] ⚠️ 剪贴板 JSON 缺少 ${promptKey}`);
                 alert(`JSON 数据中缺少 [${promptKey}] 字段。`);
             }
+
+            // 年齢制限：按 age_limit 主动选一次（缺字段即全年齢）
+            applyAgeLimit(data, '剪贴板');
         } catch (error) {
             console.error('[联动助手] 剪贴板异常:', error);
             alert('无法读取剪贴板。');
@@ -1420,6 +1483,9 @@
                 });
             }
 
+            // 年齢制限：按 age_limit 主动选一次（缺字段即全年齢）
+            applyAgeLimit(data, 'GM 储存');
+
         } catch (error) {
             console.error('[联动助手] 储存填充异常:', error);
             alert('操作失败：无法读取本地储存。');
@@ -1476,6 +1542,15 @@
 
         btnContainer.appendChild(btn3);
         btnContainer.appendChild(btn4);
+
+        // 年齢制限状态徽标（填充后显示实际选中的档位）
+        const ageBadge = document.createElement('span');
+        ageBadge.id = 'cp-age-limit-status';
+        ageBadge.textContent = '🎯 年齢制限: —';
+        ageBadge.title = '填充时依据 JSON 的 age_limit 主动选择：1=全年齢 4=R-15 2=R-18 3=R-18G';
+        ageBadge.style.cssText = 'font-size: 12px; color: #999; line-height: 1.5; margin-left: 6px;';
+        btnContainer.appendChild(ageBadge);
+
         label.appendChild(btnContainer);
 
         console.log('[联动助手] 🎉 按钮注入完成！');
@@ -1515,8 +1590,6 @@
             console.log('[联动助手] ℹ️ GM 储存中无回跳数据，跳过确认');
             return;
         }
-        GM_deleteValue(KEY_PENDING_POST_REDIRECT);
-        console.log('[chichi-pui] 🗑️ 已清除 KEY_PENDING_POST_REDIRECT');
 
         let payload;
         try { payload = JSON.parse(rawRedirect); } catch(e) { payload = null; }
@@ -1527,21 +1600,23 @@
 
         console.log(`[chichi-pui] 🔍 帖子页确认上传: uuid=${payload.uuid}`);
 
-        // 标记 uploaded
+        // 已到帖子页。回写失败时保留快照，仅重试确认，不再重新投稿。
         try {
-            const resp = await fetch(`${SERVER_BASE}/api/queue/${payload.uuid}/status`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ platform: 'chichipui', status: 'uploaded' })
-            });
-            if (resp.ok) {
-                console.log(`[chichi-pui] ✅ 上传确认完成: ${payload.uuid} → uploaded`);
-            } else {
-                console.warn(`[chichi-pui] ⚠️ 确认失败 (${resp.status})`);
+            await setSubmissionStatus('chichipui', payload, 'uploaded');
+        } catch (err) {
+            console.warn('[chichi-pui] 确认失败，30 秒后重试', err);
+            if (GM_getValue(KEY_PENDING_POST_REDIRECT, null) === rawRedirect) {
+                const retry = JSON.stringify({ ...payload, submit_ts: null });
+                GM_setValue(KEY_PENDING_POST_REDIRECT, retry);
+                setTimeout(() => {
+                    if (GM_getValue(KEY_PENDING_POST_REDIRECT, null) !== retry) return;
+                    if (/^\/posts\/[a-f0-9-]+\/?$/.test(location.pathname)) confirmChichiPuiUpload();
+                }, 30000);
             }
-        } catch (e) {
-            console.warn(`[chichi-pui] ⚠️ 确认异常: ${e.message}`);
+            return;
         }
+        if (GM_getValue(KEY_PENDING_POST_REDIRECT, null) !== rawRedirect) return;
+        GM_deleteValue(KEY_PENDING_POST_REDIRECT);
 
         // 检查循环开关
         const autoLoop = GM_getValue('flag_chichi_pui_auto_loop', false);
