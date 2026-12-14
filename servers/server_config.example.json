@@ -1,0 +1,30 @@
+{
+  "_comment": "Twitter 采集器 - LLM 配置文件示例",
+  "_usage": "将此文件重命名为 server_config.json 放到 data/twitter_collector/ 目录下，或通过 POST /api/config 接口写入",
+
+  "api_key": "sk-your-api-key-here",
+  "base_url": "https://api.openai.com/v1",
+  "model": "gpt-4o-mini",
+
+  "proxy": "http://127.0.0.1:7890",
+
+  "fallback": {
+    "_comment": "主模型拒绝（如 R-18 内容）时自动切换的次级大模型",
+    "api_key": "sk-your-fallback-key-here",
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-v4-pro"
+  },
+
+  "_proxy_comment": "proxy 用于 yt-dlp 下载视频时走代理，格式如 http://127.0.0.1:7890。留空则直连。",
+
+  "_base_url_examples": {
+    "OpenAI 官方": "https://api.openai.com/v1",
+    "DeepSeek": "https://api.deepseek.com",
+    "自建代理": "https://next.aigc2d.com/v1"
+  },
+
+  "_model_examples": {
+    "DeepSeek": ["deepseek-chat", "deepseek-reasoner", "deepseek-v4-pro"],
+    "OpenAI": ["gpt-4o-mini", "gpt-4o", "gpt-5-mini"]
+  }
+}

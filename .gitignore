@@ -15,3 +15,17 @@ scripts/data/
 scripts/server_config.json
 **/server_config.json
 !**/server_config.example.json
+
+# 诊断包（含订单等个人数据，不提交）
+debug/
+
+# Python 缓存与本地运行数据
+__pycache__/
+*.py[cod]
+*.db
+
+# 下载产物（体积大，不入库）
+downloads/
+
+# 本地 Cookie
+app/data/

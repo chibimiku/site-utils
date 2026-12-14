@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gemini 快速输入助手
 // @namespace    http://tampermonkey.net/
-// @version      1.2
+// @version      1.21
 // @description  在 Gemini 首页右下方添加快速填充按钮，支持 key-value 预设管理与可视化编辑
 // @author       Gemini
 // @match        https://gemini.google.com/*
