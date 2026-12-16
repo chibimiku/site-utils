@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Pixiv投稿 & chichi-pui填词 联动助手
 // @namespace    http://tampermonkey.net/
-// @version      1.42
-// @description  统一脚本：Pixiv端从剪贴板JSON填充投稿表单并自动储存，chichi-pui端从储存读取JSON一键填充标题和提示词（含按 age_limit 主动选择年齢制限）
+// @version      1.44
+// @description  统一脚本：Pixiv端从剪贴板JSON填充投稿表单并自动储存，chichi-pui端自动投稿并按 ai_source 选择使ったAI（含按 age_limit 主动选择年齢制限）
 // @author       Gemini
 // @match        https://www.pixiv.net/illustration/create*
 // @match        https://www.pixiv.net/users/*
@@ -121,9 +121,10 @@
     const KEY_PENDING_UPLOAD = 'pixiv_pending_upload_uuid';
     const KEY_PENDING_CONFIRM = 'pixiv_pending_confirm_uuids';
 
-    // 轮询只探测，真正执行时才占位（包括组里只剩一张的情况）。
-    function fetchPending(platform, claim = 'never') {
-        return fetch(`${SERVER_BASE}/api/queue/latest-pending?platform=${platform}&claim=${claim}&with_base64=0`, {
+    // 轮询只探测；真正执行时才占位。自动 chichi-pui 投稿在提交前等待分组稳定。
+    function fetchPending(platform, claim = 'never', waitGroupStable = false) {
+        const wait = waitGroupStable ? '&wait_group_stable=1&group_check_seconds=3&group_stable_checks=3' : '&wait_group_stable=0';
+        return fetch(`${SERVER_BASE}/api/queue/latest-pending?platform=${platform}&claim=${claim}&with_base64=0${wait}`, {
             cache: 'no-store'
         });
     }
@@ -1081,6 +1082,25 @@
     let chichiPuiUploadBusy = false;
 
     async function chichiPuiServerUpload() {
+        if (!navigator.locks?.request) {
+            console.error('[chichi-pui] 当前浏览器不支持跨标签页互斥锁，已停止自动投稿以避免重复提交');
+            chichiAutoBtn.textContent = '⚠️ 浏览器不支持多页互斥';
+            return;
+        }
+        try {
+            await navigator.locks.request('chichi-pui-auto-post', { mode: 'exclusive', ifAvailable: true }, async lock => {
+                if (!lock) {
+                    console.log('[chichi-pui] 🔒 其他标签页正在自动投稿，本页跳过');
+                    return;
+                }
+                await chichiPuiServerUploadLocked();
+            });
+        } catch (err) {
+            console.error('[chichi-pui] 获取跨标签页互斥锁失败:', err);
+        }
+    }
+
+    async function chichiPuiServerUploadLocked() {
         if (chichiPuiUploadBusy) {
             console.log('[chichi-pui] 🔒 状态机 BUSY，跳过重复触发');
             return;
@@ -1105,7 +1125,7 @@
             }
 
             // Step 2: 拉取最新待上传数据
-            const resp = await fetchPending('chichipui', 'always');
+            const resp = await fetchPending('chichipui', 'always', true);
             if (!resp.ok) throw new Error(`Server 返回错误: ${resp.status}`);
             const respJson = await resp.json();
             if (respJson.code !== 0) {
@@ -1158,10 +1178,13 @@
                 }
                 // 年齢制限：按 metadata.age_limit 主动选一次（缺字段即全年齢）
                 applyAgeLimit(data.metadata, 'Server 队列');
+                // 使ったAI：按 metadata.ai_source 选择，缺字段或无对应项时选「その他」
+                applyAiSource(data.metadata, 'Server 队列');
             } else {
                 console.log('[chichi-pui] ℹ️ 无元数据，跳过表单填充');
                 // 即使没有元数据也主动选一次，避免沿用上一次投稿的年齢制限
                 applyAgeLimit(null, 'Server 队列（无元数据）');
+                applyAiSource(null, 'Server 队列（无元数据）');
             }
 
             // 等页面处理完图片，再保存本次投稿记录。
@@ -1187,6 +1210,7 @@
                 chichiAutoBtn.textContent = '⚠️ 投稿按钮未就绪，请手动投稿';
                 return;
             }
+            // 分组稳定等待已由 latest-pending 完成：每 3 秒检查，连续 3 次无新增页才到这里。
             saveSubmission();
             submitBtn.click();
 
@@ -1223,7 +1247,7 @@
         console.log(`[chichi-pui] 🚀 首次轮询检查 | 循环: ${loopOn ? '🟢ON' : '🔴OFF'} | BUSY: ${chichiPuiUploadBusy}`);
         if (!loopOn || chichiPuiUploadBusy) return;
         try {
-            const resp = await fetchPending('chichipui');
+            const resp = await fetchPending('chichipui', 'never', false);
             if (!resp.ok) {
                 console.warn(`[chichi-pui] ⚠️ 首次检查异常: ${resp.status}`);
                 return;
@@ -1253,7 +1277,7 @@
         }
 
         try {
-            const resp = await fetchPending('chichipui');
+            const resp = await fetchPending('chichipui', 'never', false);
             if (!resp.ok) {
                 console.warn(`[chichi-pui] ⚠️ 轮询请求异常: ${resp.status}`);
                 return;
@@ -1343,6 +1367,94 @@
         return label;
     }
 
+    // ===== 使用したAI（ai_source）=====
+    // 页面必填下拉：GPT 系 → ChatGPT，Gemini 系 → Gemini；缺失、无对应项、Seedream → その他。
+    const AI_SOURCE_OTHER = 'その他';
+
+    function normalizeAiSource(raw) {
+        if (raw === null || raw === undefined) return '';
+        return String(raw).trim().toLowerCase().replace(/[\s_\-]+/g, '');
+    }
+
+    function resolveAiSourceOption(raw) {
+        const value = normalizeAiSource(raw);
+        if (!value) return AI_SOURCE_OTHER;
+        if (value.includes('seedream')) return AI_SOURCE_OTHER;
+        if (value.startsWith('gpt') || value.includes('chatgpt') || value.includes('dall') || value.includes('openai')) return 'ChatGPT';
+        if (value.includes('gemini') || value.includes('nanobanana')) return 'Gemini';
+        return AI_SOURCE_OTHER;
+    }
+
+    function findAiSourceSelect() {
+        const selects = Array.from(document.querySelectorAll('select'));
+        const labels = Array.from(document.querySelectorAll('label'));
+        for (const label of labels) {
+            const text = String(label.textContent || '').replace(/\s+/g, '');
+            if (!text.includes('使ったAI') && !text.includes('使用したAI')) continue;
+
+            const forId = label.htmlFor || label.getAttribute?.('for');
+            const field = forId ? document.getElementById(forId) : null;
+            if (field?.tagName === 'SELECT') return field;
+            if (field?.querySelector) {
+                const nested = field.querySelector('select');
+                if (nested) return nested;
+            }
+            const inLabel = label.querySelector?.('select');
+            if (inLabel) return inLabel;
+            const nearLabel = label.parentElement?.querySelector?.('select');
+            if (nearLabel) return nearLabel;
+        }
+
+        // 标签结构变化时的兜底：找同时包含 ChatGPT / Gemini 选项的下拉框。
+        const chatGpt = normalizeAiSource('ChatGPT');
+        const gemini = normalizeAiSource('Gemini');
+        return selects.find(select => {
+            const optionLabels = Array.from(select.options || []).map(option => normalizeAiSource(option.textContent));
+            return optionLabels.includes(chatGpt) && optionLabels.includes(gemini);
+        }) || null;
+    }
+
+    function applyAiSource(data, source) {
+        const pick = (obj) => (obj && typeof obj === 'object')
+            ? (obj.ai_source !== undefined ? obj.ai_source : obj.aiSource)
+            : undefined;
+        let raw = pick(data);
+        if (raw === undefined && data && typeof data === 'object' && data.metadata) raw = pick(data.metadata);
+        const desired = resolveAiSourceOption(raw);
+
+        const select = findAiSourceSelect();
+        if (!select) {
+            console.warn('[chichi-pui] ⚠️ 页面未找到「使ったAI」下拉框，跳过设置');
+            return null;
+        }
+
+        const wanted = normalizeAiSource(desired);
+        const options = Array.from(select.options || []);
+        let target = options.find(option => normalizeAiSource(option.textContent) === wanted);
+        if (!target && desired !== AI_SOURCE_OTHER) {
+            target = options.find(option => normalizeAiSource(option.textContent).includes(wanted));
+        }
+        if (!target && desired === AI_SOURCE_OTHER) {
+            target = options.find(option => {
+                const text = normalizeAiSource(option.textContent);
+                return text.includes('その他') || text.includes('其他') || text === 'other';
+            });
+        }
+        if (!target) {
+            console.warn(`[chichi-pui] ⚠️「使ったAI」中未找到选项「${desired}」，保持页面当前选择`);
+            return null;
+        }
+
+        select.value = target.value !== undefined ? target.value : target.textContent;
+        target.selected = true;
+        select.dispatchEvent(new Event('input', { bubbles: true }));
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+
+        const label = String(target.textContent || '').trim();
+        console.log(`[chichi-pui] 🎨 使ったAI 已主动选择: ${label} (ai_source=${raw === undefined ? '缺失' : JSON.stringify(raw)}, 来源=${source})`);
+        return label;
+    }
+
     async function handleClipboardFill(promptKey) {
         console.log(`[联动助手] 剪贴板填充，目标字段: ${promptKey}`);
         try {
@@ -1390,6 +1502,7 @@
 
             // 年齢制限：按 age_limit 主动选一次（缺字段即全年齢）
             applyAgeLimit(data, '剪贴板');
+            applyAiSource(data, '剪贴板');
         } catch (error) {
             console.error('[联动助手] 剪贴板异常:', error);
             alert('无法读取剪贴板。');
@@ -1485,6 +1598,7 @@
 
             // 年齢制限：按 age_limit 主动选一次（缺字段即全年齢）
             applyAgeLimit(data, 'GM 储存');
+            applyAiSource(data, 'GM 储存');
 
         } catch (error) {
             console.error('[联动助手] 储存填充异常:', error);

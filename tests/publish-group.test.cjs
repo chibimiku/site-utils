@@ -44,7 +44,9 @@ function mockPage(platform, { failImage = false, single = false, disabled = fals
             querySelector: () => input, querySelectorAll: () => [button]
         },
         findSubmitButton: () => button, hasCaptcha: () => false,
-        applyAgeLimit() {}, performFill: json => { title.value = JSON.parse(json).japanese_title; },
+        applyAgeLimit() {},
+        applyAiSource(metadata, sourceName) { result.aiSource = { metadata, source: sourceName }; },
+        performFill: json => { title.value = JSON.parse(json).japanese_title; },
         uploadBtn: { style: {} }, chichiAutoBtn: { style: {} },
         pixivUploadBusy: false, chichiPuiUploadBusy: false,
         KEY_PENDING_POST_REDIRECT: 'redirect', FEATURE_PIXIV_AUTO_LOOP: false,
@@ -96,6 +98,7 @@ for (const platform of ['pixiv', 'chichipui']) {
         assert.equal(page.changes, 1);
         assert.equal(page.clicks, 1);
         assert.equal(page.title.value, 'leader');
+        if (platform === 'chichipui') assert.equal(page.aiSource.source, 'Server 队列');
         assert.equal(page.updates.length, 0);
         page.pages.push({ uuid: 'late' });
         await page.confirm();

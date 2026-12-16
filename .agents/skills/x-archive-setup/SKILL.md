@@ -1,0 +1,19 @@
+---
+name: x-archive-setup
+description: Check and complete deployment of this repository's X timeline archive on Windows, including its Python server, tray startup, Tampermonkey script, and Edge injection.
+---
+
+# X archive deployment
+
+Use this skill when asked whether the local X archive is fully installed, or to install/start missing pieces. Resolve paths from the repository root; the expected files are `scripts/x_archive_server.py`, `scripts/x_archive_tray.pyw`, `scripts/x_archive_classifier.py`, and `scripts/X-时间线归档.user.js`. Read the repository's X archive section in `README.md` when commands or supported behavior may have changed.
+
+## Check and repair
+
+1. Inspect the actual machine before changing it. Check `python`/`py` and `pythonw`, Python version (3.9+), imports, `scripts/data/x-tray-deps`, `scripts/data/x-classifier-deps`, the model at `scripts/data/x-archive/nsfw-model.onnx`, HKCU Run value `SiteUtilsXArchive`, port 8765, the server/tray process command lines, and the Tampermonkey/Edge state if browser control is available. Do not infer that an extension or userscript is active merely because its file exists in the repository.
+2. Preserve `scripts/data/`, its SQLite database, media, existing configuration, and any user-selected archive directory. Never reset or delete archive data as part of setup. If port 8765 is occupied, identify the owning process and query the existing local service before starting another instance; do not kill an unknown process. The service claims the port exclusively and duplicate tray launches exit safely.
+3. Start/repair the local service through `scripts/x_archive_tray.pyw`. Install missing tray packages into the ignored `scripts/data/x-tray-deps` target and missing classifier packages into `scripts/data/x-classifier-deps` using the README commands. Keep dependencies inside these targets rather than modifying the system Python. If the model is missing and network access is available, download the pinned model URL documented in `README.md` to `scripts/data/x-archive/nsfw-model.onnx`; verify SHA-256 `510dce55edcd1cf8281cbe906dedb3f4963f8814bc1edfbd42d3bf261148df2d`. Skip only the optional visual-classification stack when that capability is not desired or cannot be installed, and report it as unavailable.
+4. Enable the current-user tray autostart with `pythonw -B scripts/x_archive_tray.pyw --enable-startup`, then ensure one tray/server instance is running. The service should respond at `http://127.0.0.1:8765/`; `/archive.user.js` should serve the same version as the repository script. Check the tray log under the archive folder if startup fails.
+5. In Edge, verify Tampermonkey is installed/enabled, the `X 时间线归档` userscript is enabled at version 2.0.0 (or the current repository version), and it matches `https://x.com/*` and `https://twitter.com/*`. If browser control is available, use it to inspect/update the script from `http://127.0.0.1:8765/archive.user.js`, then verify the X page's archive panel reports server connectivity. Browser extension installation prompts, permission prompts, and any sign-in or CAPTCHA must be completed by the user; do not bypass them. If browser control is unavailable, provide the exact URL and concise manual steps rather than claiming injection is verified.
+6. Confirm the expected automatic behavior through the console: with multiple X pages open there is one dedicated page marked `#site-utils-x-archive` doing the scrolling; other pages only show status. Check that the service is online and the saved checkpoint is visible. Do not unpause a globally paused collector without the user's instruction.
+
+Finish with a short status report separating verified components from anything that still needs a browser/user action. Do not claim end-to-end deployment based only on successful server startup.
